@@ -140,7 +140,9 @@ def test_never_pushes_and_prints_the_push_commands(tmp_path, monkeypatch, capsys
     code, out, err = scrub(work, monkeypatch, capsys, "--apply", "--yes")
     assert code == 0, out + err
     assert refs(upstream) == upstream_refs  # nothing was pushed
-    assert f"git remote add origin {upstream.root.as_posix()}" in out.replace("\\", "/")
+    import shlex
+    added = next(line.strip() for line in out.splitlines() if "git remote add origin" in line)
+    assert shlex.split(added)[-1].replace("\\", "/") == upstream.root.as_posix()
     assert "git push --force-with-lease" in out
 
 
@@ -248,3 +250,23 @@ def test_commits_left_empty_are_dropped_and_the_report_says_so(repo, tmp_path, m
     assert code == 0, out + err
     assert repo.messages() == ["Initial\n"]
     assert "2 before, 1 after" in out and "dropped" in out
+
+
+def test_remote_path_with_spaces_is_reported_and_quoted(tmp_path, monkeypatch, capsys):
+    """Found in the dogfood run: `git remote -v` split on whitespace lost a spaced path, so no
+    push commands were printed at all."""
+    upstream = init_repo(tmp_path / "with space", "upstream")
+    build(upstream, tmp_path / "backups")
+    clone_dir = tmp_path / "work"
+    subprocess.run(["git", "clone", "-q", str(upstream.root), str(clone_dir)], check=True)
+    from conftest import Repo
+    work = Repo(clone_dir)
+    work.git("config", "user.name", "T")
+    work.git("config", "user.email", "t@example.com")
+    code, out, err = scrub(work, monkeypatch, capsys, "--apply", "--yes")
+    assert code == 0, out + err
+    url = str(upstream.root)  # git clone records the path as given
+    assert "origin" in out and "removed by filter-repo" in out
+    added = next(line.strip() for line in out.splitlines() if "git remote add origin" in line)
+    import shlex
+    assert shlex.split(added)[-1].replace("\\", "/") == url.replace("\\", "/")

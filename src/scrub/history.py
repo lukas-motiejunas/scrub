@@ -22,6 +22,7 @@ The safety contract (CLAUDE.md rules 1, 4, 5), in the order the code enforces it
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -158,12 +159,10 @@ def redact_url(url: str) -> str:
 
 
 def _remotes(root: Path) -> dict[str, str]:
-    out = {}
-    for line in gitx.out(["remote", "-v"], root).splitlines():
-        parts = line.split()
-        if len(parts) >= 3 and parts[2] == "(push)":
-            out[parts[0]] = parts[1]
-    return out
+    """{name: push url}. One git call per remote: `git remote -v` output cannot be split
+    safely when a URL or local path contains spaces (it lost one in the dogfood run)."""
+    names = gitx.out(["remote"], root).split()
+    return {n: gitx.out(["remote", "get-url", "--push", n], root).strip() for n in names}
 
 
 def run_history(root: Path, cfg: Config, apply: bool, yes: bool) -> tuple[int, Report]:
@@ -295,7 +294,7 @@ def run_history(root: Path, cfg: Config, apply: bool, yes: bool) -> tuple[int, R
         r.undo.append("To publish the rewrite (YOU run these; scrub never pushes):")
         for name, url in remotes.items():
             r.undo += [
-                f"  git remote add {name} {redact_url(url)}",
+                f"  git remote add {name} {shlex.quote(redact_url(url))}",
                 f"  git fetch {name}",
                 f"  git push --force-with-lease {name} --all",
                 f"  git push --force-with-lease {name} --tags",
