@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 from scrub import __version__, config, gitx
+from scrub.check import run_check
 from scrub.report import Report
 
 
@@ -14,13 +16,38 @@ def _root() -> Path:
     return gitx.toplevel(Path.cwd()) or Path.cwd()
 
 
+def _repo() -> Path:
+    root = gitx.toplevel(Path.cwd())
+    if root is None:
+        raise gitx.GitError(f"{Path.cwd()} is not a git repository (or any parent)")
+    return root
+
+
+def _config(args, root: Path) -> config.Config:
+    return config.load(root, getattr(args, "config", None))
+
+
+def cmd_check(args) -> int:
+    root = _repo()
+    cfg = _config(args, root)
+    rev_args = [args.range] if args.range else None
+    code, data, report = run_check(root, cfg, rev_args, scope_label=args.range)
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(report.render())
+    return code
+
+
 def cmd_init(args) -> int:
     root = _root()
     target = root / config.CONFIG_NAME
-    if target.exists():
+    try:  # "x": exclusive create, so an existing file or symlink is never written through
+        with open(target, "x", encoding="utf-8", newline="\n") as f:
+            f.write(config.render_default())
+    except FileExistsError:
         print(f"scrub: error: {target} exists; scrub init never overwrites it", file=sys.stderr)
         return 2
-    target.write_text(config.render_default(), encoding="utf-8", newline="\n")
     r = Report(f"scrub {__version__} init")
     r.changed.append((f"wrote {target}", "1 file, the approved defaults"))
     r.protected.append(("existing scrub.toml", "never overwritten (none existed)"))
@@ -33,8 +60,16 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="scrub", description=__doc__)
     p.add_argument("--version", action="version", version=f"scrub {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", type=Path, help="path to scrub.toml (default: repo root)")
     s = sub.add_parser("init", help="write a commented scrub.toml with the defaults")
     s.set_defaults(func=cmd_init)
+    s = sub.add_parser("check", parents=[common],
+                       help="read-only audit; exit 0 clean, 1 findings, 2 error")
+    s.add_argument("range", nargs="?",
+                   help="commits to check, e.g. origin/main..HEAD (default: all of HEAD)")
+    s.add_argument("--json", action="store_true", help="machine-readable output for CI")
+    s.set_defaults(func=cmd_check)
     return p
 
 

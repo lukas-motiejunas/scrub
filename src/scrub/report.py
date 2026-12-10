@@ -15,6 +15,7 @@ class Report:
     changed: list[tuple[str, str]] = field(default_factory=list)  # (rule, count text)
     protected: list[tuple[str, str]] = field(default_factory=list)  # (what, why)
     undo: list[str] = field(default_factory=list)
+    changed_heading: str | None = None  # e.g. "-- Findings --" for the read-only check
 
     def render(self) -> str:
         out = [self.title]
@@ -23,7 +24,8 @@ class Report:
         out += self.lines
         width = max([len(r) for r, _ in self.changed + self.protected] + [20]) + 2
         out.append("")
-        out.append("-- Would change --" if self.dry_run else "-- Changed --")
+        out.append(self.changed_heading
+                   or ("-- Would change --" if self.dry_run else "-- Changed --"))
         out += [f"  - {rule:<{width}} {n}" for rule, n in self.changed] or ["  (nothing)"]
         out.append("-- Protected / skipped --")
         out += [f"  = {what:<{width}} {why}" for what, why in self.protected] or ["  (nothing)"]
