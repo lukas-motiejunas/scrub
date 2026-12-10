@@ -132,22 +132,27 @@ def _confirm(root: Path, yes: bool) -> None:
 
 def redact_url(url: str) -> str:
     """Hide credentials before a URL is printed (reports land in terminals and CI logs).
-    For scheme://...: everything before the LAST '@' is treated as userinfo, because an
-    unencoded password may hold '/', '?', '#' or '@'. That can over-redact a path with an '@'
-    in it, which is the safe direction. A password becomes ***, a token-only userinfo ***,
-    and a query string or fragment (may carry a token) ?***. scp-style `git@host:path` and
-    local paths carry no secret and are left alone."""
+    Rule, for scheme://rest (over-redacting is the safe direction):
+      1. Cut rest at the first '?' or '#'. If an '@' appears after that cut, we cannot tell a
+         password holding '?'/'#' from a query holding '@': hide everything (scheme://***).
+         Otherwise the query/fragment is shown as ?*** (it may carry a token).
+      2. Before the cut, userinfo is everything up to the LAST '@' (a password may hold '/' or
+         '@'): user:password -> user:***, token-only -> ***.
+    scp-style `git@host:path` and local paths carry no secret and are left alone."""
     m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)(.*)$", url)
     if not m:
         return url
     scheme, rest = m.groups()
-    userinfo, at, rest = rest.rpartition("@")
     cut = min([i for i in (rest.find(c) for c in "?#") if i != -1], default=len(rest))
-    rest = rest[:cut] + ("?***" if cut < len(rest) else "")
+    rest, after = rest[:cut], rest[cut:]
+    if "@" in after:
+        return scheme + "***"
+    tail = "?***" if after else ""
+    userinfo, at, hostpath = rest.rpartition("@")
     if not at:
-        return scheme + rest
+        return scheme + rest + tail
     user = userinfo.split(":", 1)[0] + ":***" if ":" in userinfo else "***"
-    return f"{scheme}{user}@{rest}"
+    return f"{scheme}{user}@{hostpath}{tail}"
 
 
 def _remotes(root: Path) -> dict[str, str]:
