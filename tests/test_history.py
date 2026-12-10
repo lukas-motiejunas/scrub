@@ -226,6 +226,8 @@ def test_nothing_to_do_does_not_rewrite(repo, tmp_path, monkeypatch, capsys):
     ("https://ghp_secret@github.com/o/r.git", "https://***@github.com/o/r.git"),
     ("git@github.com:o/r.git", "git@github.com:o/r.git"),
     ("C:/repos/upstream", "C:/repos/upstream"),
+    ("https://u:p@ss@host/r.git", "https://u:***@host/r.git"),
+    ("https://host/r.git?token=abc#frag", "https://host/r.git?***"),
 ])
 def test_printed_remote_urls_never_show_credentials(url, shown):
     assert history.redact_url(url) == shown

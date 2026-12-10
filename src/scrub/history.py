@@ -125,15 +125,23 @@ def _confirm(root: Path, yes: bool) -> None:
 
 
 def redact_url(url: str) -> str:
-    """Hide credentials in scheme://userinfo@host URLs: the report lands in terminals and CI
-    logs. A token-only userinfo is hidden whole; user:password keeps the user name.
-    scp-style `git@host:path` has no secret and is left alone."""
-    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@]+)@(.*)$", url)
+    """Hide credentials before a URL is printed (reports land in terminals and CI logs).
+    scheme://userinfo@host: userinfo ends at the LAST '@' before the first '/', so an
+    unencoded '@' in a password cannot leak its tail; a password becomes ***, a token-only
+    userinfo becomes ***. A query string or fragment may carry a token: shown as ?***.
+    scp-style `git@host:path` and local paths carry no secret and are left alone."""
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)(.*)$", url)
     if not m:
         return url
-    scheme, userinfo, rest = m.groups()
-    user = userinfo.split(":", 1)[0] + ":***" if ":" in userinfo else "***"
-    return f"{scheme}{user}@{rest}"
+    scheme, rest = m.groups()
+    cut = min([i for i in (rest.find(c) for c in "?#") if i != -1], default=len(rest))
+    rest, tail = rest[:cut], ("?***" if cut < len(rest) else "")
+    authority, slash, path = rest.partition("/")
+    userinfo, at, host = authority.rpartition("@")
+    if at:
+        user = userinfo.split(":", 1)[0] + ":***" if ":" in userinfo else "***"
+        authority = f"{user}@{host}"
+    return f"{scheme}{authority}{slash}{path}{tail}"
 
 
 def _remotes(root: Path) -> dict[str, str]:

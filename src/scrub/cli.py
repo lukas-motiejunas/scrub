@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from scrub import __version__, config, gitx
+from scrub import __version__, config, gitx, hooks
 from scrub.check import run_check
 from scrub.history import HistoryError, run_history
 from scrub.report import Report, safe
@@ -69,6 +69,23 @@ def cmd_git(args) -> int:
     return 0
 
 
+def cmd_hook(args) -> int:
+    root = _repo()
+    if args.action == "install":
+        print(hooks.install(root).render())
+        return 0
+    if args.action == "uninstall":
+        print(hooks.uninstall(root).render())
+        return 0
+    # "run": what the installed launchers call; not for humans.
+    name, rest = (args.hook_args[0], args.hook_args[1:]) if args.hook_args else ("", [])
+    if name == "commit-msg" and len(rest) == 1:
+        return hooks.run_commit_msg(root, Path(rest[0]))
+    if name == "pre-push":
+        return hooks.run_pre_push(root, sys.stdin.buffer.read())
+    raise hooks.HookError(f"unknown hook invocation: {args.hook_args}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="scrub", description=__doc__)
     p.add_argument("--version", action="version", version=f"scrub {__version__}")
@@ -91,6 +108,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yes", action="store_true",
                    help="with --history --apply: skip typing the repo name (for scripts)")
     s.set_defaults(func=cmd_git)
+    s = sub.add_parser("hook", parents=[common],
+                       help="install/uninstall commit-msg and pre-push hooks in this clone")
+    s.add_argument("action", choices=["install", "uninstall", "run"])
+    s.add_argument("hook_args", nargs="*", help=argparse.SUPPRESS)
+    s.set_defaults(func=cmd_hook)
     return p
 
 
@@ -101,7 +123,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (config.ConfigError, gitx.GitError, ProtectedPathError, HistoryError) as e:
+    except (config.ConfigError, gitx.GitError, ProtectedPathError, HistoryError,
+            hooks.HookError) as e:
         text = "\n".join(safe(line) for line in str(e).splitlines())
         print(f"scrub: error: {text}", file=sys.stderr)
         return 2
