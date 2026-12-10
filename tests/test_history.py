@@ -235,3 +235,16 @@ def test_nothing_to_do_does_not_rewrite(repo, tmp_path, monkeypatch, capsys):
 ])
 def test_printed_remote_urls_never_show_credentials(url, shown):
     assert history.redact_url(url) == shown
+
+
+def test_commits_left_empty_are_dropped_and_the_report_says_so(repo, tmp_path, monkeypatch, capsys):
+    """filter-repo prunes a commit whose only change was a removed path (measured in the
+    dogfood run, 2026-12-11); the report must say a commit disappeared, not stay silent."""
+    repo.write_config(f'backup_dir = "{(tmp_path / "backups").as_posix()}"\n')
+    repo.commit("Initial\n", {"a.txt": "a\n", "scrub.toml": (repo.root / "scrub.toml").read_text("utf-8")})
+    repo.commit("Only a plan\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n",
+                {".superpowers/plan.md": "p\n"})
+    code, out, err = scrub(repo, monkeypatch, capsys, "--apply", "--yes")
+    assert code == 0, out + err
+    assert repo.messages() == ["Initial\n"]
+    assert "2 before, 1 after" in out and "dropped" in out

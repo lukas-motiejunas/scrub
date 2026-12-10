@@ -13,7 +13,9 @@ The safety contract (CLAUDE.md rules 1, 4, 5), in the order the code enforces it
      a failed verify aborts with history untouched.
   5. Personal files that the rewrite would delete from the working tree (filter-repo ends
      with `git reset --hard`; measured 2026-12-11) are copied aside and put back.
-  6. Never pushes. filter-repo removes `origin` itself; we print the commands to re-add it
+  6. Reports the commit count before and after: filter-repo drops a commit whose only change
+     was a removed path (measured in the dogfood run, 2026-12-11).
+  7. Never pushes. filter-repo removes `origin` itself; we print the commands to re-add it
      and force-push for a human to run.
 """
 
@@ -267,6 +269,11 @@ def run_history(root: Path, cfg: Config, apply: bool, yes: bool) -> tuple[int, R
 
     after = preview(root, cfg)
     left = len(after.messages.examples) + len(after.plan.paths)
+    dropped = len(hp.commits) - len(after.commits)
+    r.lines.append(f"Commits: {len(hp.commits)} before, {len(after.commits)} after"
+                   + (f"; {dropped} became empty once their paths were removed and were dropped "
+                      "by filter-repo, messages included (they are in the bundle)." if dropped > 0
+                      else "."))
     r.lines.append(f"Re-scan after rewrite: {len(after.messages.examples)} message(s) and "
                    f"{len(after.plan.paths)} path(s) still match"
                    + (" (clean)." if left == 0 else " -- NOT CLEAN, see above."))
