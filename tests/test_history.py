@@ -219,3 +219,13 @@ def test_nothing_to_do_does_not_rewrite(repo, tmp_path, monkeypatch, capsys):
     code, out, _ = scrub(repo, monkeypatch, capsys, "--apply", "--yes")
     assert code == 0 and "Nothing to rewrite" in out
     assert refs(repo) == before and not (tmp_path / "backups").exists()
+
+
+@pytest.mark.parametrize("url, shown", [
+    ("https://user:ghp_secret@github.com/o/r.git", "https://user:***@github.com/o/r.git"),
+    ("https://ghp_secret@github.com/o/r.git", "https://***@github.com/o/r.git"),
+    ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+    ("C:/repos/upstream", "C:/repos/upstream"),
+])
+def test_printed_remote_urls_never_show_credentials(url, shown):
+    assert history.redact_url(url) == shown

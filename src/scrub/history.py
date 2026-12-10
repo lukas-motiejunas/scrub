@@ -19,6 +19,7 @@ The safety contract (CLAUDE.md rules 1, 4, 5), in the order the code enforces it
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -121,6 +122,18 @@ def _confirm(root: Path, yes: bool) -> None:
     if typed.strip() != root.name:
         raise HistoryError(f"confirmation failed: expected the repo name '{root.name}' "
                            "(or pass --yes in scripts). Nothing was changed.")
+
+
+def redact_url(url: str) -> str:
+    """Hide credentials in scheme://userinfo@host URLs: the report lands in terminals and CI
+    logs. A token-only userinfo is hidden whole; user:password keeps the user name.
+    scp-style `git@host:path` has no secret and is left alone."""
+    m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@]+)@(.*)$", url)
+    if not m:
+        return url
+    scheme, userinfo, rest = m.groups()
+    user = userinfo.split(":", 1)[0] + ":***" if ":" in userinfo else "***"
+    return f"{scheme}{user}@{rest}"
 
 
 def _remotes(root: Path) -> dict[str, str]:
@@ -256,7 +269,7 @@ def run_history(root: Path, cfg: Config, apply: bool, yes: bool) -> tuple[int, R
         r.undo.append("To publish the rewrite (YOU run these; scrub never pushes):")
         for name, url in remotes.items():
             r.undo += [
-                f"  git remote add {name} {url}",
+                f"  git remote add {name} {redact_url(url)}",
                 f"  git fetch {name}",
                 f"  git push --force-with-lease {name} --all",
                 f"  git push --force-with-lease {name} --tags",
@@ -265,3 +278,4 @@ def run_history(root: Path, cfg: Config, apply: bool, yes: bool) -> tuple[int, R
     if print_err:
         print("scrub: warning: the re-scan still finds matches; see the report", file=sys.stderr)
     return (2 if print_err else 0), r
+
