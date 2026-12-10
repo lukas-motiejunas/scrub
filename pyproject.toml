@@ -1,0 +1,26 @@
+[project]
+name = "scrub"
+version = "0.1.0"
+description = "Removes AI-attribution trailers and personal tool state from git repos, with a verified backup first."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Lukas Motiejūnas" }]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+scrub = "scrub.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/scrub"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,13 @@
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+
+# Personal and tool state: never shared (scrub's own default remove_paths)
+.claude/settings.local.json
+CLAUDE.local.md
+.superpowers/
+.remember/
