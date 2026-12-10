@@ -4,7 +4,16 @@ Plain ASCII framing so Windows consoles, CI logs and pipes all read it."""
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
+
+# Commit messages and paths are written by whoever made the repo. C0/C1 control characters
+# (except tab) are shown as \xNN so an escape sequence is displayed, never executed.
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def safe(text: str) -> str:
+    return _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
 
 
 @dataclass
@@ -31,4 +40,4 @@ class Report:
         out += [f"  = {what:<{width}} {why}" for what, why in self.protected] or ["  (nothing)"]
         out.append("-- Undo --")
         out += [f"  {u}" for u in self.undo] or ["  (nothing to undo)"]
-        return "\n".join(out)
+        return "\n".join(safe(line) for line in out)

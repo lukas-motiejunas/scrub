@@ -9,7 +9,8 @@ from pathlib import Path
 
 from scrub import __version__, config, gitx
 from scrub.check import run_check
-from scrub.report import Report
+from scrub.report import Report, safe
+from scrub.worktree import ProtectedPathError, run_worktree
 
 
 def _root() -> Path:
@@ -33,7 +34,7 @@ def cmd_check(args) -> int:
     rev_args = [args.range] if args.range else None
     code, data, report = run_check(root, cfg, rev_args, scope_label=args.range)
     if args.json:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
+        print(json.dumps(data, indent=2))  # ASCII: escapes every control char
     else:
         print(report.render())
     return code
@@ -56,6 +57,13 @@ def cmd_init(args) -> int:
     return 0
 
 
+def cmd_git(args) -> int:
+    root = _repo()
+    cfg = _config(args, root)
+    print(run_worktree(root, cfg, apply=args.apply).render())
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="scrub", description=__doc__)
     p.add_argument("--version", action="version", version=f"scrub {__version__}")
@@ -70,6 +78,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="commits to check, e.g. origin/main..HEAD (default: all of HEAD)")
     s.add_argument("--json", action="store_true", help="machine-readable output for CI")
     s.set_defaults(func=cmd_check)
+    s = sub.add_parser("git", parents=[common],
+                       help="untrack personal/tool paths (+ .gitignore); --history rewrites history")
+    s.add_argument("--apply", action="store_true", help="act (default is a dry run)")
+    s.set_defaults(func=cmd_git)
     return p
 
 
@@ -80,6 +92,6 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (config.ConfigError, gitx.GitError) as e:
-        print(f"scrub: error: {e}", file=sys.stderr)
+    except (config.ConfigError, gitx.GitError, ProtectedPathError) as e:
+        print(f"scrub: error: {safe(str(e))}", file=sys.stderr)
         return 2

@@ -104,3 +104,11 @@ def test_not_a_repo_is_an_error(tmp_path, monkeypatch, capsys):
 
 def test_empty_repo_is_clean(repo, monkeypatch, capsys):
     assert run(repo, monkeypatch, capsys)[0] == 0
+
+
+def test_terminal_control_characters_in_messages_are_neutralised(repo, monkeypatch, capsys):
+    repo.commit("Evil\x1b]0;pwned\x07\n\nBody \x1b[2J\n\nCo-Authored-By: Claude \x1b[31m<noreply@anthropic.com>\n")
+    code, out, _ = run(repo, monkeypatch, capsys)
+    assert code == 1
+    assert "\x1b" not in out and "\x07" not in out
+    assert "\\x1b" in out  # shown, not executed
