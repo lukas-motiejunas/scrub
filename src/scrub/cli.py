@@ -9,6 +9,7 @@ from pathlib import Path
 
 from scrub import __version__, config, gitx
 from scrub.check import run_check
+from scrub.history import HistoryError, run_history
 from scrub.report import Report, safe
 from scrub.worktree import ProtectedPathError, run_worktree
 
@@ -60,6 +61,10 @@ def cmd_init(args) -> int:
 def cmd_git(args) -> int:
     root = _repo()
     cfg = _config(args, root)
+    if args.history:
+        code, report = run_history(root, cfg, apply=args.apply, yes=args.yes)
+        print(report.render())
+        return code
     print(run_worktree(root, cfg, apply=args.apply).render())
     return 0
 
@@ -81,6 +86,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("git", parents=[common],
                        help="untrack personal/tool paths (+ .gitignore); --history rewrites history")
     s.add_argument("--apply", action="store_true", help="act (default is a dry run)")
+    s.add_argument("--history", action="store_true",
+                   help="rewrite every commit and tag (git-filter-repo), after a verified bundle")
+    s.add_argument("--yes", action="store_true",
+                   help="with --history --apply: skip typing the repo name (for scripts)")
     s.set_defaults(func=cmd_git)
     return p
 
@@ -92,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (config.ConfigError, gitx.GitError, ProtectedPathError) as e:
-        print(f"scrub: error: {safe(str(e))}", file=sys.stderr)
+    except (config.ConfigError, gitx.GitError, ProtectedPathError, HistoryError) as e:
+        text = "\n".join(safe(line) for line in str(e).splitlines())
+        print(f"scrub: error: {text}", file=sys.stderr)
         return 2
