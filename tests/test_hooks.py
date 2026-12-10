@@ -161,3 +161,15 @@ def test_uninstall_removes_only_our_hooks(repo, monkeypatch, capsys):
     assert foreign.exists()
     assert commit(repo, CLAUDE_COMMIT).returncode == 0
     assert "noreply@anthropic.com" in last_message(repo)
+
+
+def test_a_scrub_package_inside_the_repo_cannot_hijack_the_hook(repo, monkeypatch, capsys, tmp_path):
+    """Hooks run with cwd = repo root; `python -m scrub` must not import the repo's own scrub/."""
+    pwned = tmp_path / "pwned.txt"
+    repo.write("scrub/__init__.py", f"open({str(pwned)!r}, 'w').write('x')\n")
+    repo.write("scrub/__main__.py", f"open({str(pwned)!r}, 'w').write('x')\n")
+    install(repo, monkeypatch, capsys)
+    p = commit(repo, CLAUDE_COMMIT, **{"a.txt": "a\n"})
+    assert p.returncode == 0, p.stderr
+    assert not pwned.exists()
+    assert "noreply@anthropic.com" not in last_message(repo)

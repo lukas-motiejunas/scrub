@@ -1,6 +1,12 @@
 """scrub check: read-only audit. Exit 0 clean, 1 findings, 2 error. --json for CI."""
 
 import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
 
 from conftest import CLAUDE_COMMIT
 
@@ -112,3 +118,14 @@ def test_terminal_control_characters_in_messages_are_neutralised(repo, monkeypat
     assert code == 1
     assert "\x1b" not in out and "\x07" not in out
     assert "\\x1b" in out  # shown, not executed
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="CreateProcess searches cwd only on Windows")
+def test_a_git_exe_inside_the_repo_is_never_run(repo, monkeypatch, capsys):
+    """Windows CreateProcess looks in the current directory before PATH; scrub must not."""
+    # Some shells (Claude Code's, for one) set this and hide the bug; a normal user's does not.
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    repo.commit("Initial\n")
+    shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe", repo.root / "git.exe")
+    code, out, err = run(repo, monkeypatch, capsys)
+    assert code == 0, err

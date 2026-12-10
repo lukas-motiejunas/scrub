@@ -33,7 +33,9 @@ from scrub.report import Report
 from scrub.worktree import ProtectedPathError, protected_error
 
 # Spec order: `git filter-repo`, else Python 3.8's module (the owner's PC has it there).
-FILTER_REPO_CANDIDATES = [["git", "filter-repo"], ["py", "-3.8", "-m", "git_filter_repo"]]
+# -I: filter-repo runs with cwd = the repo, and `-m` would otherwise import a
+# git_filter_repo.py the repo itself ships. cmd[0] is resolved by gitx.which (never cwd).
+FILTER_REPO_CANDIDATES = [["git", "filter-repo"], ["py", "-3.8", "-I", "-m", "git_filter_repo"]]
 INSTALL_HINT = ("Install it with `uv tool install git-filter-repo` (or `pip install git-filter-repo`) "
                 "so that `git filter-repo --version` works, then re-run.")
 IN_PROGRESS = {"MERGE_HEAD": "merge", "rebase-merge": "rebase", "rebase-apply": "rebase or am",
@@ -71,6 +73,10 @@ def preview(root: Path, cfg: Config) -> HistoryPlan:
 
 def find_filter_repo() -> tuple[list[str], str] | None:
     for cmd in FILTER_REPO_CANDIDATES:
+        exe = gitx.which(cmd[0])
+        if exe is None:
+            continue
+        cmd = [exe] + cmd[1:]
         try:
             p = subprocess.run(cmd + ["--version"], capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
@@ -126,22 +132,22 @@ def _confirm(root: Path, yes: bool) -> None:
 
 def redact_url(url: str) -> str:
     """Hide credentials before a URL is printed (reports land in terminals and CI logs).
-    scheme://userinfo@host: userinfo ends at the LAST '@' before the first '/', so an
-    unencoded '@' in a password cannot leak its tail; a password becomes ***, a token-only
-    userinfo becomes ***. A query string or fragment may carry a token: shown as ?***.
-    scp-style `git@host:path` and local paths carry no secret and are left alone."""
+    For scheme://...: everything before the LAST '@' is treated as userinfo, because an
+    unencoded password may hold '/', '?', '#' or '@'. That can over-redact a path with an '@'
+    in it, which is the safe direction. A password becomes ***, a token-only userinfo ***,
+    and a query string or fragment (may carry a token) ?***. scp-style `git@host:path` and
+    local paths carry no secret and are left alone."""
     m = re.match(r"^([a-zA-Z][a-zA-Z0-9+.-]*://)(.*)$", url)
     if not m:
         return url
     scheme, rest = m.groups()
+    userinfo, at, rest = rest.rpartition("@")
     cut = min([i for i in (rest.find(c) for c in "?#") if i != -1], default=len(rest))
-    rest, tail = rest[:cut], ("?***" if cut < len(rest) else "")
-    authority, slash, path = rest.partition("/")
-    userinfo, at, host = authority.rpartition("@")
-    if at:
-        user = userinfo.split(":", 1)[0] + ":***" if ":" in userinfo else "***"
-        authority = f"{user}@{host}"
-    return f"{scheme}{authority}{slash}{path}{tail}"
+    rest = rest[:cut] + ("?***" if cut < len(rest) else "")
+    if not at:
+        return scheme + rest
+    user = userinfo.split(":", 1)[0] + ":***" if ":" in userinfo else "***"
+    return f"{scheme}{user}@{rest}"
 
 
 def _remotes(root: Path) -> dict[str, str]:

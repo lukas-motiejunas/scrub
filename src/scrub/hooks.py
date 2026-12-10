@@ -8,7 +8,9 @@ interpreter's NAME up on PATH (compat/mingw.c parse_interpreter), so an absolute
 scrub's own Python cannot go in the shebang. Instead the launcher is tiny Python that any
 Python 3 can run (`python` on Windows, `python3` elsewhere), and it re-runs
 `<the Python that installed it> -m scrub hook run <hook> ...`, passing argv and stdin through.
-If that interpreter is gone, the hook fails closed and says how to fix it.
+It runs it with -I (isolated): git starts hooks with cwd = the repo root, and plain
+`python -m scrub` would import a `scrub/` package the repo itself ships (a test proves the
+hijack, and that -I stops it). If that interpreter is gone, the hook fails closed.
 
 Modes (scrub.toml `hook`, read at commit time): off | warn | strip | block.
 pre-push always checks the commits being pushed; uninstall the hooks to stop it.
@@ -40,7 +42,8 @@ import sys
 
 PYTHON = {sys.executable!r}
 try:
-    sys.exit(subprocess.call([PYTHON, "-m", "scrub", "hook", "run", "{hook}"] + sys.argv[1:]))
+    # -I: git runs hooks from the repo root, and a repo may ship its own scrub/ package.
+    sys.exit(subprocess.call([PYTHON, "-I", "-m", "scrub", "hook", "run", "{hook}"] + sys.argv[1:]))
 except OSError as e:
     sys.stderr.write("scrub {hook} hook: cannot start %s (%s).\\n"
                      "Reinstall: scrub hook install   Remove: scrub hook uninstall\\n" % (PYTHON, e))
