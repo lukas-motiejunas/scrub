@@ -7,13 +7,17 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-# Commit messages and paths are written by whoever made the repo. C0/C1 control characters
-# (except tab) are shown as \xNN so an escape sequence is displayed, never executed.
-_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+# Commit messages and paths are written by whoever made the repo. Every rendered line is one
+# field's worth of text, so ANY control character in it (newline included, tab excepted) is
+# shown as \xNN, and bidi overrides / line separators as \uXXXX: displayed, never interpreted,
+# and unable to fake an extra report line. Emoji joiners (U+200D) are not escaped.
+_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+_BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]")
 
 
 def safe(text: str) -> str:
-    return _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+    text = _CONTROL.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+    return _BIDI.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
 @dataclass

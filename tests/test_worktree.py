@@ -107,3 +107,44 @@ def test_nothing_tracked_still_adds_the_ignore_rules(repo, monkeypatch, capsys):
     code, out, err = scrub(repo, monkeypatch, capsys, "--apply")
     assert code == 0, err
     assert repo.git("check-ignore", ".remember/now.md").strip() == ".remember/now.md"
+
+
+def test_undo_command_quotes_hostile_paths_as_literal_pathspecs(repo, monkeypatch, capsys):
+    repo.commit("Initial\n", {".superpowers/$(touch pwned) 'x'.md": "p\n"})
+    code, out, _ = scrub(repo, monkeypatch, capsys, "--apply")
+    assert code == 0
+    undo = next(line for line in out.splitlines() if "git restore --staged" in line)
+    assert """':(literal).superpowers/$(touch pwned) '"'"'x'"'"'.md'""" in undo
+
+
+def test_symlinked_gitignore_is_refused(repo, monkeypatch, capsys, tmp_path):
+    import os
+    import pytest
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep me\n", encoding="utf-8")
+    try:
+        os.symlink(outside, repo.root / ".gitignore")
+    except OSError:
+        pytest.skip("this Windows account cannot create symlinks")
+    repo.commit("Initial\n", {".remember/now.md": "x\n"})
+    code, _, err = scrub(repo, monkeypatch, capsys, "--apply")
+    assert code == 2 and "symlink" in err
+    assert outside.read_text("utf-8") == "keep me\n"
+
+
+def test_the_printed_undo_command_really_restores_the_index(repo, monkeypatch, capsys):
+    import shlex
+    personal(repo)
+    repo.write(".claude/hooks/$weird [1].py", "x\n")
+    repo.git("add", "-f", "--", ".claude/hooks/$weird [1].py")
+    repo.write_config("remove_paths = ['.claude/hooks/', '.superpowers/']\nkeep_paths = []\n")
+    repo.git("add", "scrub.toml")
+    repo.git("commit", "-q", "-m", "more")
+    before = tracked(repo)
+    code, out, _ = scrub(repo, monkeypatch, capsys, "--apply")
+    assert code == 0 and tracked(repo) != before
+    undo = next(line for line in out.splitlines() if "git restore --staged" in line)
+    argv = shlex.split(undo.split("Before committing:", 1)[1])
+    assert argv[0] == "git"
+    repo.git(*argv[1:])
+    assert tracked(repo) == before

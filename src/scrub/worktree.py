@@ -13,6 +13,7 @@ Contract:
 from __future__ import annotations
 
 import os
+import shlex
 from pathlib import Path
 
 from scrub import __version__, audit, gitx, paths
@@ -72,6 +73,10 @@ def run_worktree(root: Path, cfg: Config, apply: bool) -> Report:
         raise protected_error(plan)
 
     gitignore = root / ".gitignore"
+    if gitignore.is_symlink() or (gitignore.exists() and not gitignore.is_file()):
+        # A cloned repo can ship .gitignore as a symlink to any file; never write through it.
+        raise ProtectedPathError(f"{gitignore} is a symlink or not a regular file; refusing "
+                                 "to edit it. Nothing was changed.")
     have = _existing_lines(gitignore)
     new_lines = [x for x in gitignore_lines(cfg) if x not in have]
     targets = plan.paths
@@ -115,7 +120,8 @@ def run_worktree(root: Path, cfg: Config, apply: bool) -> Report:
     r.lines.append("Review with `git status`, then commit, e.g.: "
                    "git commit -m \"Stop tracking personal tool state\"")
     r.undo = [
-        "Before committing:  git restore --staged -- .gitignore " + " ".join(_q(p) for p in targets),
+        "Before committing:  git restore --staged -- .gitignore "
+        + " ".join(_q(p) for p in targets),
         f"  then delete the block under '{MARKER[:40]}...' in .gitignore",
         "  (or `git checkout -- .gitignore` if .gitignore was tracked before).",
         "After committing:   git revert HEAD",
@@ -124,4 +130,6 @@ def run_worktree(root: Path, cfg: Config, apply: bool) -> Report:
 
 
 def _q(p: str) -> str:
-    return f'"{p}"' if any(c in p for c in " '\"$&;|<>()*?[]") else p
+    """A path as a git literal pathspec in POSIX-shell quotes (Git Bash, Linux). shlex.quote
+    makes any path inert in the shell; :(literal) stops git reading * or [ as a glob."""
+    return shlex.quote(f":(literal){p}")
