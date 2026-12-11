@@ -252,3 +252,16 @@ def test_install_skips_a_foreign_pre_commit_instead_of_failing(repo, monkeypatch
     out = capsys.readouterr().out
     assert hook.read_text("utf-8") == "#!/bin/sh\necho theirs\n"
     assert "pre-commit" in out and (repo.root / ".git" / "hooks" / "commit-msg").exists()
+
+
+def test_walk_in_a_repo_skips_gitignored_files(repo, monkeypatch, capsys):
+    repo.write(".gitignore", "private/\n")
+    (repo.root / "private").mkdir()
+    (repo.root / "pics").mkdir()
+    make_jpeg(repo.root / "private" / "ignored.jpg")
+    make_jpeg(repo.root / "pics" / "tracked.jpg")
+    make_jpeg(repo.root / "untracked.jpg")
+    repo.git("add", ".gitignore", "pics/tracked.jpg")
+    repo.commit("Add a photo")
+    _code, files, _ = media_json(monkeypatch, capsys, repo.root, ".")
+    assert set(files) == {"pics/tracked.jpg", "untracked.jpg"}
