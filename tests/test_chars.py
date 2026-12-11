@@ -350,3 +350,47 @@ def test_finding_render_line_is_escaped():
     f = chars.scan("a\u202eb\n", SAFE).findings[0]
     line = f.render("docs/x.md")
     assert "docs/x.md:1:2" in line and "U+202E" in line and "\u202e" not in line
+
+
+# ---- hardening (security review, 2026-12-11) ----
+
+def _tags(s):
+    return "".join(chr(0xE0000 + ord(c)) for c in s)
+
+
+@pytest.mark.parametrize("spec", ["gbeng", "gbsct", "gbwls"])
+def test_the_three_rgi_subdivision_flags_survive(spec):
+    text = "\U0001F3F4" + _tags(spec) + "\U000E007F\n"
+    assert chars.scan(text, SAFE).findings == []
+
+
+@pytest.mark.parametrize("spec", ["usca", "gbsecret", "rm -rf"])
+def test_any_other_tag_run_after_a_black_flag_is_smuggling(spec):
+    text = "\U0001F3F4" + _tags(spec) + "\U000E007F\n"
+    r = chars.scan(text, SAFE)
+    assert r.text == "\U0001F3F4\n"
+    assert set(classes(r)) == {"tag"} and len(r.findings) == len(spec) + 1
+
+
+@pytest.mark.parametrize("ch", ["\u3164", "\uffa0", "\u115f", "\u1160", "\u17b4", "\u17b5"])
+def test_blank_letters_are_reported_not_removed(ch):
+    """They render as nothing but are letters: removing one can rename an identifier."""
+    text = f"var a{ch}b = 1;\n"
+    r = chars.scan(text, SAFE, path="a.js")
+    assert r.text == text
+    assert [(f.cls, f.action) for f in r.findings] == [("blank-letter", "reported")]
+    assert ch not in r.findings[0].context
+
+
+@pytest.mark.parametrize("ch", ["\u0600", "\U0001d173", "\U000110bd"])
+def test_other_format_characters_are_reported_not_removed(ch):
+    text = f"x{ch}y\n"
+    r = chars.scan(text, SAFE)
+    assert r.text == text
+    assert [(f.cls, f.action) for f in r.findings] == [("format", "reported")]
+
+
+@pytest.mark.parametrize("ch", ["\ue000", "\U000f0000"])
+def test_private_use_is_left_alone(ch):
+    """Icon fonts (Nerd Fonts, Font Awesome) live in the private use area."""
+    assert chars.scan(f"icon {ch} here\n", SAFE).findings == []

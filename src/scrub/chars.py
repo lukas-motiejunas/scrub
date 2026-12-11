@@ -18,6 +18,12 @@ or replace single code points, so no other character changes). Stated per class:
   nbsp              U+00A0                                         policy.nbsp
   space             U+1680, U+2000-200A, U+202F, U+205F            policy.spaces -> one U+0020
   line-separator    U+2028, U+2029                                 reported only (meaning varies)
+  blank-letter      U+115F, U+1160, U+17B4, U+17B5, U+3164, U+FFA0 reported only: letters that
+                    render as nothing; removing one can rename an identifier
+  format            any other Cf (Arabic number signs, Egyptian and musical format
+                    controls, ...)                                 reported only
+Private use (icon fonts) and unassigned code points (newer Unicode than Python's tables, e.g.
+new emoji) are never reported: removing them would delete real characters.
 
 "Needed" joiners (ASSUMED, a deliberate over-approximation that keeps too much rather than
 break text): a ZWJ is emoji glue when the character before it is an emoji (or U+FE0F) and the
@@ -26,7 +32,9 @@ in a script that uses joiners (Arabic family, Syriac, Thaana, NKo, Indic, Tibeta
 Khmer, Mongolian). A variation selector is attached when the character before it is a base
 that its range is defined for (emoji for VS15/16, CJK ideographs for VS17-256, ...). One
 selector per base: a second one in a row is detached (the "emoji smuggling" payload).
-A tag sequence is kept only in the RGI shape: U+1F3F4, one or more tag specs, U+E007F.
+A tag sequence is kept only when it is one of the three RGI subdivision flags (England,
+Scotland, Wales: U+1F3F4, the tags for gbeng/gbsct/gbwls, U+E007F). Any other tag run is the
+blocking `tag` class, so nothing can be smuggled inside a flag (security review, 2026-12-11).
 
 Emoji ranges are hand-written, broader than Extended_Pictographic (Python's unicodedata has
 no emoji properties), so the error is always on the keeping side.
@@ -54,6 +62,8 @@ _INVISIBLE = frozenset([0x180E, *range(0x2061, 0x2065), *range(0x206A, 0x2070),
                         *range(0xFFF9, 0xFFFC)])
 _SPACES = frozenset([0x1680, *range(0x2000, 0x200B), 0x202F, 0x205F])
 _LINE_SEP = frozenset([0x2028, 0x2029])
+_BLANK_LETTERS = frozenset([0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0])
+_RGI_FLAG_TAGS = frozenset(["gbeng", "gbsct", "gbwls"])
 ZWNJ, ZWJ, VS15, VS16, BOM = 0x200C, 0x200D, 0xFE0E, 0xFE0F, 0xFEFF
 BLACK_FLAG, CANCEL_TAG = 0x1F3F4, 0xE007F
 
@@ -126,7 +136,7 @@ def _hidden(ch: str) -> bool:
     cp = ord(ch)
     cat = unicodedata.category(ch)
     return (cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp") or (cat == "Zs" and ch != " ")
-            or _vs_ranges(cp) is not None)
+            or _vs_ranges(cp) is not None or cp in _BLANK_LETTERS)
 
 
 def escape(text: str) -> str:
@@ -301,12 +311,15 @@ def _context(text: str, i: int) -> str:
 
 
 def _tag_sequence_end(text: str, i: int) -> int | None:
-    """If text[i] starts an RGI-shaped flag tag sequence, the index after its cancel tag."""
+    """If text[i] (U+1F3F4) starts one of the RGI subdivision flags, the index after its
+    cancel tag; else None, and every tag character after it is a finding."""
     j = i + 1
-    while j < len(text) and 0xE0020 <= ord(text[j]) <= 0xE007E:
+    while j < len(text) and 0xE0020 <= ord(text[j]) <= 0xE007E and j - i <= 8:
         j += 1
-    if j > i + 1 and j < len(text) and ord(text[j]) == CANCEL_TAG:
-        return j + 1
+    if j < len(text) and ord(text[j]) == CANCEL_TAG:
+        spec = "".join(chr(ord(c) - 0xE0000) for c in text[i + 1:j])
+        if spec in _RGI_FLAG_TAGS:
+            return j + 1
     return None
 
 
@@ -345,6 +358,10 @@ def classify(text: str, i: int) -> str | None:
         return "space"
     if cp in _LINE_SEP:
         return "line-separator"
+    if cp in _BLANK_LETTERS:
+        return "blank-letter"
+    if unicodedata.category(text[i]) == "Cf":
+        return "format"
     return None
 
 
@@ -361,7 +378,7 @@ def _action(cls: str, policy: Policy, lang: Lang | None, in_lit: bool,
         if lang is not None:  # code: outside a literal it is a syntax hazard, inside it is data
             return ("reported" if in_lit or not fix else "normalised"), ""
         return ("normalised" if fix and setting == "normalise" else "reported"), ""
-    if cls == "line-separator":
+    if cls in ("line-separator", "blank-letter", "format"):
         return "reported", ""
     if cls == "bom-at-start":
         if policy.bom_at_start == "keep":
