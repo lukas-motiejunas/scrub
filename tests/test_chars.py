@@ -41,7 +41,7 @@ def test_report_mode_finds_but_never_changes():
     r = chars.scan(text, REPORT)
     assert r.text == text
     assert classes(r) == ["zero-width", "bidi", "nbsp"]
-    assert {f.action for f in r.findings} == {"reported"}
+    assert [f.action for f in r.findings] == ["reported", "reported", "noted"]
 
 
 def test_off_mode_still_reports_bidi_and_tags_but_nothing_else():
@@ -205,12 +205,18 @@ def test_real_text_is_unchanged(text):
 
 # ---- spaces ----
 
-def test_nbsp_is_reported_by_default_and_kept():
+def test_nbsp_is_noted_by_default_and_kept():
+    """Noted = shown for information, not a finding: check and the hooks do not fail on it."""
     text = "Kaina: 10\u00a0\u20ac\n"  # Lithuanian / French typography: NBSP before the euro sign
     r = chars.scan(text, SAFE)
     assert r.text == text
     (f,) = r.findings
-    assert (f.cls, f.action) == ("nbsp", "reported")
+    assert (f.cls, f.action, f.counts) == ("nbsp", "noted", False)
+
+
+def test_nbsp_set_to_normalise_counts_in_report_mode():
+    r = chars.scan("10\u00a0\u20ac\n", chars.Policy(mode="report", nbsp="normalise"))
+    assert (r.findings[0].action, r.findings[0].counts) == ("reported", True)
 
 
 def test_nbsp_normalise_turns_it_into_a_space():
@@ -232,7 +238,7 @@ def test_narrow_figure_and_thin_spaces_are_normalised_in_safe_mode(ch):
 def test_odd_spaces_can_be_set_to_report():
     text = "10\u202f000\n"
     r = chars.scan(text, chars.Policy(mode="safe", spaces="report"))
-    assert r.text == text and r.findings[0].action == "reported"
+    assert r.text == text and r.findings[0].action == "noted"
 
 
 def test_line_separators_are_reported_not_rewritten():
@@ -277,14 +283,14 @@ def test_nbsp_inside_a_string_literal_is_reported_only():
     text = 'price = "10\u00a0\u20ac"\n'
     r = chars.scan(text, SAFE, path="a.py")
     assert r.text == text
-    assert (r.findings[0].action, r.findings[0].in_literal) == ("reported", True)
+    assert (r.findings[0].action, r.findings[0].in_literal) == ("noted", True)
 
 
 def test_odd_space_inside_a_js_template_literal_spanning_lines_is_reported_only():
     text = "const s = `line one\nline\u202ftwo`;\nlet y\u202f= 2;\n"
     r = chars.scan(text, SAFE, path="a.js")
     assert r.text == "const s = `line one\nline\u202ftwo`;\nlet y = 2;\n"
-    assert [f.action for f in r.findings] == ["reported", "normalised"]
+    assert [f.action for f in r.findings] == ["noted", "normalised"]
 
 
 def test_apostrophe_in_a_comment_does_not_open_a_string():

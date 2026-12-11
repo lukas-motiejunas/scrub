@@ -39,6 +39,8 @@ blocking `tag` class, so nothing can be smuggled inside a flag (security review,
 Emoji ranges are hand-written, broader than Extended_Pictographic (Python's unicodedata has
 no emoji properties), so the error is always on the keeping side.
 
+Actions: see Finding.action. Only `removed`, `normalised` and `reported` are findings (exit
+codes, hooks); `noted` is shown for information and `kept` is listed as protected.
 mode: off -> only bidi and tag are reported (a security class; "off" cannot hide it),
       report -> everything found, nothing changed, safe -> the table above.
 Code files (by extension) get a quote-aware literal scan: NBSP and odd spaces inside a string
@@ -170,7 +172,10 @@ class Finding:
     col: int  # 1-based, in code points
     cp: int
     cls: str
-    action: str  # removed | normalised | reported | kept
+    # removed | normalised: changed in safe mode. reported: a finding left as it is (report
+    # mode, or a class a human must judge). noted: information only, not a finding (NBSP or
+    # an odd space by the `report` setting, or inside a string literal). kept: protected.
+    action: str
     in_literal: bool = False
     context: str = ""  # escaped, never raw
     why: str = ""  # for action "kept"
@@ -189,8 +194,8 @@ class Finding:
 
     @property
     def counts(self) -> bool:
-        """A finding for exit codes and the Findings section; "kept" ones are protected."""
-        return self.action != "kept"
+        """A finding for exit codes, hooks and the Findings section."""
+        return self.action not in ("kept", "noted")
 
     def render(self, path: str = "") -> str:
         where = f"{escape(path)}:" if path else ""
@@ -376,8 +381,12 @@ def _action(cls: str, policy: Policy, lang: Lang | None, in_lit: bool,
         if setting == "keep":
             return None, ""
         if lang is not None:  # code: outside a literal it is a syntax hazard, inside it is data
-            return ("reported" if in_lit or not fix else "normalised"), ""
-        return ("normalised" if fix and setting == "normalise" else "reported"), ""
+            if in_lit:
+                return "noted", ""
+            return ("normalised" if fix else "reported"), ""
+        if setting == "report":
+            return "noted", ""
+        return ("normalised" if fix else "reported"), ""
     if cls in ("line-separator", "blank-letter", "format"):
         return "reported", ""
     if cls == "bom-at-start":
