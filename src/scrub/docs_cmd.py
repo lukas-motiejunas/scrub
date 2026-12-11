@@ -33,15 +33,17 @@ def _n(count: int, word: str) -> str:
 
 
 def detail_lines(ts: textfiles.TextScan, limit: int = DETAIL_LIMIT,
-                 include_noted: bool = True) -> list[str]:
+                 include_noted: bool = True, would: bool = True) -> list[str]:
+    """would=True (the default) wherever nothing has been changed yet."""
     out = []
+    verb = "would remove" if would else "removed"
     for r in ts.results:
         for f in r.findings:
             if f.action == "noted" and not include_noted:
                 continue
-            out.append("  " + f.render(r.path))
+            out.append("  " + f.render(r.path, would=would))
         for pattern, n, line in r.removed:
-            out.append(f"  {chars.escape(r.path)}:{n}: boilerplate [{pattern}] removed: "
+            out.append(f"  {chars.escape(r.path)}:{n}: boilerplate [{pattern}] {verb}: "
                        f"{chars.escape(line)}")
         for pattern, n, line in r.refused:
             out.append(f"  {chars.escape(r.path)}:{n}: PROTECTED line, boilerplate skipped for "
@@ -108,7 +110,7 @@ def run_docs(root: Path, cfg: Config, pathspecs: list[str], cwd: Path, apply: bo
     r = Report(f"scrub {__version__} docs | repo {root.name} | chars mode {cfg.chars.mode} | "
                f"config: {cfg.source}", dry_run=not apply)
     r.lines.append(scope_line(ts, label))
-    r.lines += detail_lines(ts)
+    r.lines += detail_lines(ts, would=not apply)
     r.changed = changed_rows(ts)
     r.protected = protected_rows(ts)
     if not targets:
@@ -151,7 +153,7 @@ def run_text(cfg: Config, data: bytes) -> tuple[bytes, Report]:
     ts.results.append(fr)
     r = Report(f"scrub {__version__} text | stdin -> stdout | chars mode {cfg.chars.mode} | "
                f"config: {cfg.source}")
-    r.lines += detail_lines(ts)
+    r.lines += detail_lines(ts, would=False)
     r.lines += [f"  <stdin>: message rule [{rule}] removed: {chars.escape(line)}"
                 for _kind, rule, line in msg.removed]
     r.changed = changed_rows(ts) + [(rule, "removed") for _k, rule, _l in msg.removed]

@@ -88,6 +88,7 @@ def test_dry_run_reports_and_changes_nothing(repo, monkeypatch, capsys):
     assert "zero-width" in out and "bidi" in out and "BLOCKING" in out
     assert "*Generated with [Claude Code]*" in out
     assert "README.md:3:" in out and "U+200B" in out
+    assert "would remove" in out
     assert "\u200b" not in out and "\u202e" not in out  # escaped, never raw
 
 

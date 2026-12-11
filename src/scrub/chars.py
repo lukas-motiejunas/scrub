@@ -166,6 +166,9 @@ class Policy:
     bom_at_start: str = "remove"  # remove | report | keep
 
 
+_WOULD = {"removed": "would remove", "normalised": "would normalise"}
+
+
 @dataclass(frozen=True)
 class Finding:
     line: int
@@ -197,12 +200,16 @@ class Finding:
         """A finding for exit codes, hooks and the Findings section."""
         return self.action not in ("kept", "noted")
 
-    def render(self, path: str = "") -> str:
+    def render(self, path: str = "", would: bool = False) -> str:
+        """would=True where nothing has been changed yet (dry run, check, a refusing hook)."""
         where = f"{escape(path)}:" if path else ""
         tag = " BLOCKING" if self.blocking else ""
         lit = " (in a string literal)" if self.in_literal else ""
+        action = self.action
+        if would and action in _WOULD:
+            action = _WOULD[action]
         return (f"{where}{self.line}:{self.col} {self.codepoint} {self.name} "
-                f"[{self.cls}{tag}] {self.action}{lit}  near: {self.context}")
+                f"[{self.cls}{tag}] {action}{lit}  near: {self.context}")
 
     def as_dict(self, path: str = "") -> dict:
         return {"path": path, "line": self.line, "col": self.col, "codepoint": self.codepoint,

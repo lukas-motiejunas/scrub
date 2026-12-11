@@ -193,6 +193,7 @@ def test_pre_commit_refuses_a_bidi_control_in_a_staged_markdown_file(repo, monke
     assert p.returncode != 0
     err = (p.stdout + p.stderr).decode("utf-8", "replace")
     assert "U+202E" in err and "BLOCKING" in err and "refused" in err
+    assert "would remove" in err and "] removed" not in err
     assert "\u202e" not in err
     assert repo.git("rev-parse", "HEAD") == head
 

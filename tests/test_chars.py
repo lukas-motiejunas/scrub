@@ -400,3 +400,10 @@ def test_other_format_characters_are_reported_not_removed(ch):
 def test_private_use_is_left_alone(ch):
     """Icon fonts (Nerd Fonts, Font Awesome) live in the private use area."""
     assert chars.scan(f"icon {ch} here\n", SAFE).findings == []
+
+
+def test_render_says_would_when_nothing_was_changed_yet():
+    f = chars.scan("a\u200bb\u00a0c\n", chars.Policy(nbsp="normalise")).findings
+    assert "] would remove" in f[0].render("x.md", would=True)
+    assert "] would normalise" in f[1].render("x.md", would=True)
+    assert "] removed" in f[0].render("x.md")

@@ -148,7 +148,8 @@ def run_commit_msg(root: Path, msg_file: Path) -> int:
     if not result.changed and not hits:
         return 0
     lines = [f"  - {safe(line)}   ({rule})" for _k, rule, line in result.removed]
-    lines += ["  - " + f.render("message") for f in hits]
+    would = cfg.hook != "strip"
+    lines += ["  - " + f.render("message", would=would) for f in hits]
     removed = "\n".join(lines)
     if cfg.hook == "warn":
         print(f"scrub (warn): would remove from this commit message:\n{removed}", file=sys.stderr)
@@ -179,7 +180,9 @@ def run_pre_commit(root: Path) -> int:
     ts = textfiles.scan(root, cfg, "index")
     if not ts.with_findings:
         return 0
-    details = "\n".join(safe(x) for x in docs_cmd.detail_lines(ts, include_noted=False))
+    fixing = not ts.blocking and cfg.docs.hook == "strip"
+    details = "\n".join(safe(x) for x in docs_cmd.detail_lines(ts, include_noted=False,
+                                                                 would=not fixing))
     if ts.blocking:
         print(f"{details}\nscrub pre-commit: commit refused: bidi control or tag character in "
               "a staged file (BLOCKING: the Trojan Source class; a human must look).\n"
