@@ -27,7 +27,10 @@ from scrub.check import run_check
 from scrub.report import Report, safe
 
 MARKER = "scrub-hook v1"
-HOOKS = ("commit-msg", "pre-push")
+HOOKS = ("commit-msg", "pre-push", "pre-commit")
+# pre-commit is the media hook. Many repos already have one (the pre-commit framework), so a
+# foreign pre-commit is skipped and reported instead of failing the whole install.
+OPTIONAL = ("pre-commit",)
 ZERO = "0" * 40
 SCISSORS = b"# ------------------------ >8 ------------------------"
 
@@ -69,19 +72,24 @@ class HookError(Exception):
 
 def install(root: Path) -> Report:
     d = hooks_dir(root)
-    foreign = [d / h for h in HOOKS if (d / h).exists() and not _ours(d / h)]
+    foreign = [d / h for h in HOOKS if h not in OPTIONAL and (d / h).exists() and not _ours(d / h)]
     if foreign:
         raise HookError(", ".join(str(f) for f in foreign) + " exists and was not installed by "
                         "scrub; nothing was changed. Move it aside or chain it by hand.")
     d.mkdir(parents=True, exist_ok=True)
     r = Report(f"scrub {__version__} hook install | repo {root.name}")
     for h in HOOKS:
+        if (d / h).exists() and not _ours(d / h):
+            r.protected.append(((d / h).as_posix(), "not installed by scrub; left alone. Media "
+                                "hook not installed: chain `scrub hook run pre-commit` by hand"))
+            continue
         (d / h).write_text(launcher(h), encoding="utf-8", newline="\n")
         os.chmod(d / h, 0o755)
         r.changed.append((f"wrote {(d / h).as_posix()}", "launcher"))
     cfg = config.load(root)
     r.lines.append(f"commit-msg mode: {cfg.hook} (from {cfg.source}; read at every commit)")
     r.lines.append("pre-push: refuses a push whose new commits have findings (scrub check).")
+    r.lines.append(f"pre-commit: [media] hook = {cfg.media.hook} (privacy mode, staged media)")
     hooks_path = gitx.run(["config", "core.hooksPath"], root, check=False).stdout.strip()
     if hooks_path:
         r.protected.append(("core.hooksPath is set", f"{hooks_path.decode()}: git will NOT run "

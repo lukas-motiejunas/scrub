@@ -10,6 +10,8 @@ from pathlib import Path
 from scrub import __version__, config, gitx, hooks
 from scrub.check import run_check
 from scrub.history import HistoryError, run_history
+from scrub.media import hook as media_hook
+from scrub.media.run import run_media
 from scrub.report import Report, safe
 from scrub.worktree import ProtectedPathError, run_worktree
 
@@ -81,9 +83,19 @@ def cmd_hook(args) -> int:
     name, rest = (args.hook_args[0], args.hook_args[1:]) if args.hook_args else ("", [])
     if name == "commit-msg" and len(rest) == 1:
         return hooks.run_commit_msg(root, Path(rest[0]))
+    if name == "pre-commit":
+        return media_hook.run_pre_commit(root)
     if name == "pre-push":
         return hooks.run_pre_push(root, sys.stdin.buffer.read())
     raise hooks.HookError(f"unknown hook invocation: {args.hook_args}")
+
+
+def cmd_media(args) -> int:
+    root = _root()
+    cfg = _config(args, root)
+    code, data, report = run_media(root, cfg, args.paths, apply=args.apply, mode=args.mode)
+    print(json.dumps(data, indent=2) if args.json else report.render())  # ASCII JSON
+    return code
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -113,6 +125,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", choices=["install", "uninstall", "run"])
     s.add_argument("hook_args", nargs="*", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_hook)
+    s = sub.add_parser("media", parents=[common],
+                       help="strip photo/video metadata (pixels and streams untouched)")
+    s.add_argument("paths", nargs="*", type=Path,
+                   help="files or folders (default: the current folder; folders use [media] include)")
+    s.add_argument("--apply", action="store_true", help="act (default is a dry run)")
+    s.add_argument("--mode", choices=["privacy", "full"], help="override [media] mode")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
+    s.set_defaults(func=cmd_media)
     return p
 
 

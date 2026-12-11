@@ -12,6 +12,7 @@ from pathlib import Path
 
 from scrub import __version__, audit
 from scrub.config import Config
+from scrub.media import check as media_check
 from scrub.report import Report
 
 FIX_HINTS = [
@@ -38,12 +39,15 @@ def run_check(root: Path, cfg: Config, rev_args: list[str] | None = None,
         candidates = audit.tracked_paths(root)
         path_scope = "tracked files (git ls-files)"
     plan = audit.plan_paths(cfg, candidates)
+    media_findings, media_skipped = media_check.scan(root, cfg, candidates)
 
     findings, protected, errors = [], [], []
     for (kind, rule), commits in msgs.by_rule.items():
         findings.append({"kind": kind, "rule": rule, "commits": commits})
     for rule, ps in plan.removed.items():
         findings.append({"kind": "path", "rule": rule, "paths": ps})
+    findings += media_findings
+    protected += media_skipped
     for reason, commits in msgs.kept.items():
         protected.append({"what": reason, "why": "protected in code", "commits": commits})
     for rule, ps in plan.kept.items():
@@ -60,7 +64,8 @@ def run_check(root: Path, cfg: Config, rev_args: list[str] | None = None,
         "repo": str(root),
         "config": cfg.source,
         "scope": {"messages": scope_label or "HEAD", "commits_scanned": msgs.scanned,
-                  "paths": path_scope, "paths_scanned": len(candidates)},
+                  "paths": path_scope, "paths_scanned": len(candidates),
+                  "media": media_check.SCOPE},
         "findings": findings,
         "protected": protected,
         "errors": errors,
@@ -81,6 +86,11 @@ def run_check(root: Path, cfg: Config, rev_args: list[str] | None = None,
             r.changed += [(f"    {p}", "") for p in f["paths"][:20]]
             if len(f["paths"]) > 20:
                 r.changed.append((f"    ... and {len(f['paths']) - 20} more", ""))
+        elif f["kind"] == "media":
+            r.changed.append((f["rule"], _n(len(f["paths"]), "file")))
+            r.changed += [(f"    {p}", ", ".join(f["fields"][p])) for p in f["paths"][:20]]
+            if len(f["paths"]) > 20:
+                r.changed.append((f"    ... and {len(f['paths']) - 20} more", ""))
         else:
             r.changed.append((f["rule"], _n(len(f["commits"]), "commit")))
     for p in protected:
@@ -88,7 +98,7 @@ def run_check(root: Path, cfg: Config, rev_args: list[str] | None = None,
         r.protected.append((p["what"], f"kept in {n} ({p['why']})"))
     for e in errors:
         r.protected.append((f"{', '.join(e['paths'])}", f"PROTECTED licence file; rule {e['rule']!r} refused"))
-    r.undo = list(FIX_HINTS)
+    r.undo = list(FIX_HINTS) + ([media_check.HINT] if media_findings else [])
     r.changed_heading = "-- Findings --"
     return code, data, r
 
