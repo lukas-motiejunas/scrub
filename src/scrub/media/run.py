@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -137,20 +138,31 @@ class Backup:
         return dst
 
 
+def temp_next_to(path: Path, suffix: str = "") -> Path:
+    """A new, empty temp file in the same folder (so os.replace is atomic). mkstemp creates it
+    with O_EXCL and a random name: a file or symlink planted in the repo under a predictable
+    name can never be written through."""
+    fd, name = tempfile.mkstemp(prefix=f".{path.stem}.", suffix=f".scrub-tmp{suffix}",
+                                dir=path.parent)
+    os.close(fd)
+    return Path(name)
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
-    tmp = path.with_name(f".{path.name}.scrub-tmp")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    shutil.copymode(path, tmp)
-    os.replace(tmp, path)
+    tmp = temp_next_to(path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _restore(path: Path, saved: Path) -> None:
-    tmp = path.with_name(f".{path.name}.scrub-restore")
-    shutil.copy2(saved, tmp)
-    os.replace(tmp, path)
+    _atomic_write(path, saved.read_bytes())
 
 
 # ---- one file ----
@@ -200,7 +212,7 @@ def process_video(path: Path, rel: str, policy: Policy, apply: bool,
                   backup: Backup | None) -> FileResult:
     r = FileResult(rel, kind="video", format=path.suffix.lower().lstrip("."))
     r.bytes_before = path.stat().st_size
-    tmp = path.with_name(f".{path.stem}.scrub-tmp{path.suffix}")
+    tmp = None
     try:
         extra = video.provenance_gate(video.container_items(path), policy)
         tool = video.find_ffmpeg()
@@ -215,6 +227,7 @@ def process_video(path: Path, rel: str, policy: Policy, apply: bool,
         if not apply:
             r.status = "would clean"
             return r
+        tmp = temp_next_to(path, path.suffix)  # ffmpeg picks the muxer from the extension
         video.write_clean(tool, path, tmp)
         problems = video.verify(tool, path, tmp, plan)
         if problems:
@@ -243,7 +256,8 @@ def process_video(path: Path, rel: str, policy: Policy, apply: bool,
         r.status, r.reason = "error", f"{e}; untouched"
         return r
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def process(path: Path, rel: str, policy: Policy, apply: bool, backup: Backup | None) -> FileResult:

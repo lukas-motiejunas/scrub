@@ -98,7 +98,7 @@ def test_reencoded_streams_fail_verification_and_the_original_stays(tmp_path, mo
     assert code == 2 and files["clip.mp4"]["status"] == "failed"
     assert "streamhash" in files["clip.mp4"]["reason"]
     assert p.read_bytes() == original
-    assert not list(tmp_path.glob(".clip.scrub-tmp*"))
+    assert not list(tmp_path.glob("*scrub-tmp*"))
 
 
 def test_no_ffmpeg_reports_it_and_changes_nothing(tmp_path, monkeypatch, capsys):

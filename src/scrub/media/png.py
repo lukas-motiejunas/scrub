@@ -17,6 +17,7 @@ from scrub.media.model import (ICC, IMAGE, PRIVACY, PROVENANCE, STRUCTURE, Item,
                                Part)
 
 FORMAT = "png"
+MAX_TEXT = 16 << 20  # a compressed iTXt is inflated at most this far (decompression bombs)
 SIGNATURE = b"\x89PNG\r\n\x1a\n"
 XMP_KEYWORD = b"XML:com.adobe.xmp"
 _CRITICAL = {b"IHDR", b"PLTE", b"IDAT", b"IEND"}
@@ -46,9 +47,12 @@ def _itxt_text(body: bytes) -> tuple[bytes, bytes | None]:
     _lang, _, rest = rest.partition(b"\x00")
     _translated, _, text = rest.partition(b"\x00")
     if compressed:
+        d = zlib.decompressobj()
         try:
-            text = zlib.decompress(text)
+            text = d.decompress(text, MAX_TEXT)
         except zlib.error:
+            return keyword, None
+        if d.unconsumed_tail:  # larger than MAX_TEXT: treated as unreadable (still dropped)
             return keyword, None
     return keyword, text
 

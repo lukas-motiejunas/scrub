@@ -287,3 +287,21 @@ def test_jpeg_with_exif_that_cannot_be_parsed_is_left_untouched(tmp_path, monkey
     code, files, _ = media_json(monkeypatch, capsys, tmp_path, "a.jpg", "--apply")
     assert code == 2 and "orientation" in files["a.jpg"]["reason"]
     assert p.read_bytes() == broken
+
+
+def test_a_compressed_text_chunk_is_inflated_only_up_to_a_cap():
+    import zlib
+
+    from scrub.media import png
+    bomb = zlib.compress(b"\x00" * (png.MAX_TEXT + 1), 9)
+    body = png.XMP_KEYWORD + b"\x00\x01\x00\x00\x00" + bomb
+    assert png._itxt_text(body) == (png.XMP_KEYWORD, None)
+    ok = png.XMP_KEYWORD + b"\x00\x01\x00\x00\x00" + zlib.compress(b"<x:xmpmeta/>")
+    assert png._itxt_text(ok) == (png.XMP_KEYWORD, b"<x:xmpmeta/>")
+
+
+def test_no_temp_file_is_left_behind(tmp_path, monkeypatch, capsys):
+    make_jpeg(tmp_path / "a.jpg")
+    make_png(tmp_path / "b.png")
+    media(monkeypatch, capsys, tmp_path, ".", "--apply")
+    assert not list(tmp_path.rglob("*scrub-tmp*"))
