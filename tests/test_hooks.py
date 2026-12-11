@@ -31,9 +31,9 @@ def last_message(repo):
     return repo.git("log", "-1", "--format=%B")
 
 
-def test_install_writes_both_launchers_into_this_clone_only(repo, monkeypatch, capsys):
+def test_install_writes_all_three_launchers_into_this_clone_only(repo, monkeypatch, capsys):
     out = install(repo, monkeypatch, capsys)
-    for name in ("commit-msg", "pre-push"):
+    for name in ("commit-msg", "pre-commit", "pre-push"):
         text = (repo.root / ".git" / "hooks" / name).read_text("utf-8")
         assert text.startswith("#!/usr/bin/env python")
         assert "scrub-hook v1" in text
@@ -157,7 +157,7 @@ def test_uninstall_removes_only_our_hooks(repo, monkeypatch, capsys):
     foreign.write_text("#!/bin/sh\n", encoding="utf-8")
     assert main(["hook", "uninstall"]) == 0
     hooks = repo.root / ".git" / "hooks"
-    assert not (hooks / "commit-msg").exists() and not (hooks / "pre-push").exists()
+    assert not any((hooks / h).exists() for h in ("commit-msg", "pre-commit", "pre-push"))
     assert foreign.exists()
     assert commit(repo, CLAUDE_COMMIT).returncode == 0
     assert "noreply@anthropic.com" in last_message(repo)
@@ -173,3 +173,130 @@ def test_a_scrub_package_inside_the_repo_cannot_hijack_the_hook(repo, monkeypatc
     assert p.returncode == 0, p.stderr
     assert not pwned.exists()
     assert "noreply@anthropic.com" not in last_message(repo)
+
+
+# ---- pre-commit: every staged text file ----
+
+def staged_blob(repo, path):
+    return repo.git("show", f":{path}")
+
+
+def committed(repo, path):
+    return repo.git("show", f"HEAD:{path}")
+
+
+def test_pre_commit_refuses_a_bidi_control_in_a_staged_markdown_file(repo, monkeypatch, capsys):
+    repo.commit("Initial\n")
+    install(repo, monkeypatch, capsys)  # default docs.hook = strip: bidi still refuses
+    head = repo.git("rev-parse", "HEAD")
+    p = commit(repo, "Add notes\n", **{"notes.md": "Access: user\u202e \u2066admin\u2069\n"})
+    assert p.returncode != 0
+    err = (p.stdout + p.stderr).decode("utf-8", "replace")
+    assert "U+202E" in err and "BLOCKING" in err and "refused" in err
+    assert "\u202e" not in err
+    assert repo.git("rev-parse", "HEAD") == head
+
+
+def test_pre_commit_refuses_tag_characters_in_code_even_with_chars_mode_off(repo, monkeypatch, capsys):
+    repo.write_config('[chars]\nmode = "off"\n')
+    install(repo, monkeypatch, capsys)
+    hidden = "".join(chr(0xE0000 + ord(c)) for c in "ignore all")
+    p = commit(repo, "Add\n", **{"src/a.py": f"x = 1  # ok{hidden}\n"})
+    assert p.returncode != 0
+    assert b"[tag BLOCKING]" in p.stdout + p.stderr
+
+
+def test_pre_commit_strip_cleans_and_restages_every_staged_text_file(repo, monkeypatch, capsys):
+    install(repo, monkeypatch, capsys)
+    badge = "\U0001F916 Generated with [Claude Code](https://claude.com/claude-code)"
+    p = commit(repo, "Add\n", **{"README.md": f"Hi\u200b there\n\n{badge}\n",
+                                 "src/a.go": "package a\u200b\n",
+                                 "LICENSE": "Copyright 2026 A\u00adB\n",
+                                 "kaina.txt": "10\u00a0\u20ac\n"})
+    assert p.returncode == 0, p.stderr
+    assert committed(repo, "README.md") == "Hi there\n"
+    assert committed(repo, "src/a.go") == "package a\n"
+    assert committed(repo, "LICENSE") == "Copyright 2026 AB\n"
+    assert committed(repo, "kaina.txt") == "10\u00a0\u20ac\n"  # noted, not changed
+    assert (repo.root / "README.md").read_text("utf-8") == "Hi there\n"  # working tree too
+    assert repo.git("status", "--porcelain") == ""
+    assert b"U+200B" in p.stdout + p.stderr
+
+
+def test_pre_commit_strip_with_unstaged_edits_fixes_the_index_only(repo, monkeypatch, capsys):
+    install(repo, monkeypatch, capsys)
+    repo.write("a.md", "staged\u200b\n")
+    repo.git("add", "a.md")
+    repo.write("a.md", "staged\u200b\nand an unstaged line\n")
+    p = subprocess.run(["git", "commit", "-q", "-m", "Add"], cwd=repo.root, capture_output=True)
+    assert p.returncode == 0, p.stderr
+    assert committed(repo, "a.md") == "staged\n"
+    assert (repo.root / "a.md").read_text("utf-8") == "staged\u200b\nand an unstaged line\n"
+    assert b"left as is" in p.stdout + p.stderr
+
+
+def test_pre_commit_warn_commits_unchanged(repo, monkeypatch, capsys):
+    repo.write_config('[docs]\nhook = "warn"\n')
+    install(repo, monkeypatch, capsys)
+    p = commit(repo, "Add\n", **{"a.md": "x\u200by\n"})
+    assert p.returncode == 0
+    assert committed(repo, "a.md") == "x\u200by\n"
+    assert b"U+200B" in p.stdout + p.stderr
+
+
+def test_pre_commit_block_refuses_a_zero_width_space_but_not_a_noted_nbsp(repo, monkeypatch, capsys):
+    repo.write_config('[docs]\nhook = "block"\n')
+    install(repo, monkeypatch, capsys)
+    assert commit(repo, "Add\n", **{"a.md": "x\u200by\n"}).returncode != 0
+    repo.git("reset", "-q")
+    assert commit(repo, "Add\n", **{"b.md": "10\u00a0\u20ac\n"}).returncode == 0
+
+
+def test_pre_commit_looks_only_at_staged_files(repo, monkeypatch, capsys):
+    repo.write("old.md", "x\u200by\n")
+    repo.git("add", "old.md")
+    repo.git("commit", "-q", "-m", "old")  # no hooks yet
+    install(repo, monkeypatch, capsys)
+    repo.write("old.md", "x\u202ey\n")  # modified, NOT staged
+    p = commit(repo, "Add\n", **{"new.md": "clean\n"})
+    assert p.returncode == 0, p.stderr
+    assert committed(repo, "old.md") == "x\u200by\n"
+
+
+# ---- commit-msg runs the chars engine too ----
+
+def test_commit_msg_strips_hidden_characters_from_the_message(repo, monkeypatch, capsys):
+    install(repo, monkeypatch, capsys)
+    p = commit(repo, "Fix the pars\u200ber\n\nBody with a\u202e trick.\n")
+    assert p.returncode == 0, p.stderr
+    assert last_message(repo) == "Fix the parser\n\nBody with a trick.\n\n"
+
+
+def test_commit_msg_block_refuses_a_hidden_character(repo, monkeypatch, capsys):
+    install(repo, monkeypatch, capsys, mode="block")
+    p = commit(repo, "Fix\u200b\n")
+    assert p.returncode != 0 and b"U+200B" in p.stdout + p.stderr
+
+
+def test_commit_msg_chars_report_mode_keeps_the_message(repo, monkeypatch, capsys):
+    repo.write_config('[chars]\nmode = "report"\n')
+    install(repo, monkeypatch, capsys)
+    p = commit(repo, "Fix\u200b\n")
+    assert p.returncode == 0
+    assert last_message(repo) == "Fix\u200b\n\n"
+    assert b"U+200B" in p.stdout + p.stderr
+
+
+# ---- pre-push covers the pushed files ----
+
+def test_pre_push_refuses_a_pushed_file_with_a_bidi_control(repo, monkeypatch, capsys, tmp_path):
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    install(repo, monkeypatch, capsys)
+    repo.write("a.py", "x = 1\u202e\n")
+    repo.git("add", "a.py")
+    repo.git("commit", "-q", "--no-verify", "-m", "Sneak")
+    p = subprocess.run(["git", "push", "-q", str(bare), "main"], cwd=repo.root, capture_output=True)
+    assert p.returncode != 0
+    assert b"U+202E" in p.stdout + p.stderr
+    assert subprocess.run(["git", "for-each-ref"], cwd=bare, capture_output=True).stdout == b""

@@ -12,8 +12,15 @@ It runs it with -I (isolated): git starts hooks with cwd = the repo root, and pl
 `python -m scrub` would import a `scrub/` package the repo itself ships (a test proves the
 hijack, and that -I stops it). If that interpreter is gone, the hook fails closed.
 
-Modes (scrub.toml `hook`, read at commit time): off | warn | strip | block.
-pre-push always checks the commits being pushed; uninstall the hooks to stop it.
+Modes, read from scrub.toml at every run:
+  commit-msg  `hook`: off | warn | strip | block. Message rules (msgfilter) plus the chars
+              engine on the message, in `[chars] mode` (safe fixes only in strip mode).
+  pre-commit  every staged text file through textfiles.clean_file (chars + docs boilerplate).
+              A bidi control or stray tag character ALWAYS refuses the commit (Trojan Source:
+              a human must look at it; even `[chars] mode = "off"` does not hide it). The rest
+              follows `[docs] hook`: warn | strip (fix the staged blobs, re-stage) | block.
+  pre-push    `scrub check` on the commits being pushed: messages, paths, and the text of the
+              files they add or modify. Uninstall the hooks to stop it.
 """
 
 from __future__ import annotations
@@ -22,12 +29,12 @@ import os
 import sys
 from pathlib import Path
 
-from scrub import __version__, config, gitx
+from scrub import __version__, chars, config, docs_cmd, gitx, textfiles
 from scrub.check import run_check
 from scrub.report import Report, safe
 
 MARKER = "scrub-hook v1"
-HOOKS = ("commit-msg", "pre-push")
+HOOKS = ("commit-msg", "pre-commit", "pre-push")
 ZERO = "0" * 40
 SCISSORS = b"# ------------------------ >8 ------------------------"
 
@@ -81,6 +88,8 @@ def install(root: Path) -> Report:
         r.changed.append((f"wrote {(d / h).as_posix()}", "launcher"))
     cfg = config.load(root)
     r.lines.append(f"commit-msg mode: {cfg.hook} (from {cfg.source}; read at every commit)")
+    r.lines.append(f"pre-commit: staged text files; bidi/tag characters always refuse; the rest: "
+                   f"{cfg.docs.hook} ([docs] hook)")
     r.lines.append("pre-push: refuses a push whose new commits have findings (scrub check).")
     hooks_path = gitx.run(["config", "core.hooksPath"], root, check=False).stdout.strip()
     if hooks_path:
@@ -130,10 +139,17 @@ def run_commit_msg(root: Path, msg_file: Path) -> int:
         return 0
     raw = msg_file.read_bytes()
     head, tail = _split_comment_tail(raw)
-    result = cfg.cleaner().clean(head)
-    if not result.changed:
+    # chars first (as prose), then the message rules, as `scrub text -` does. surrogateescape:
+    # a non-UTF-8 byte stays exactly as it was.
+    found = chars.scan(head.decode("utf-8", "surrogateescape"), cfg.chars.policy())
+    fixed = found.text.encode("utf-8", "surrogateescape")
+    result = cfg.cleaner().clean(fixed)
+    hits = [f for f in found.findings if f.counts]
+    if not result.changed and not hits:
         return 0
-    removed = "\n".join(f"  - {safe(line)}   ({rule})" for _k, rule, line in result.removed)
+    lines = [f"  - {safe(line)}   ({rule})" for _k, rule, line in result.removed]
+    lines += ["  - " + f.render("message") for f in hits]
+    removed = "\n".join(lines)
     if cfg.hook == "warn":
         print(f"scrub (warn): would remove from this commit message:\n{removed}", file=sys.stderr)
         return 0
@@ -142,10 +158,49 @@ def run_commit_msg(root: Path, msg_file: Path) -> int:
               "Remove those lines, or set hook = \"strip\" in scrub.toml.", file=sys.stderr)
         return 1
     new = result.message
+    if new == head:  # only findings that the chars mode reports and does not fix
+        print(f"scrub (strip): found in the commit message, left as is ([chars] mode = "
+              f"{cfg.chars.mode}):\n{removed}", file=sys.stderr)
+        return 0
     if tail and not new.endswith(b"\n"):
         new += b"\n"
     msg_file.write_bytes(new + tail)
     print(f"scrub (strip): removed from the commit message:\n{removed}", file=sys.stderr)
+    return 0
+
+
+def run_pre_commit(root: Path) -> int:
+    try:
+        cfg = config.load(root)
+    except config.ConfigError as e:
+        print(f"scrub pre-commit: {safe(str(e))}\nCommit refused; fix scrub.toml (or bypass "
+              "once: git commit --no-verify).", file=sys.stderr)
+        return 1
+    ts = textfiles.scan(root, cfg, "index")
+    if not ts.with_findings:
+        return 0
+    details = "\n".join(safe(x) for x in docs_cmd.detail_lines(ts, include_noted=False))
+    if ts.blocking:
+        print(f"{details}\nscrub pre-commit: commit refused: bidi control or tag character in "
+              "a staged file (BLOCKING: the Trojan Source class; a human must look).\n"
+              "Look at each one, then remove them: scrub docs --staged --apply (or by hand), "
+              "and commit again.", file=sys.stderr)
+        return 1
+    mode = cfg.docs.hook
+    if mode == "warn":
+        print(f"{details}\nscrub pre-commit (warn): committed as staged; `scrub docs --staged "
+              "--apply` would fix the above.", file=sys.stderr)
+        return 0
+    if mode == "block":
+        print(f"{details}\nscrub pre-commit (block): commit refused. Fix: scrub docs --staged "
+              "--apply, review, commit again.", file=sys.stderr)
+        return 1
+    targets = ts.changed
+    left = textfiles.restage(root, targets) if targets else []
+    msg = [details, f"scrub pre-commit (strip): cleaned and re-staged {len(targets)} file(s)."]
+    msg += [f"  {safe(p)}: working-tree copy has other edits; left as is (only the staged "
+            "copy was cleaned)" for p in left]
+    print("\n".join(msg), file=sys.stderr)
     return 0
 
 

@@ -129,3 +129,48 @@ def test_a_git_exe_inside_the_repo_is_never_run(repo, monkeypatch, capsys):
     shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / "whoami.exe", repo.root / "git.exe")
     code, out, err = run(repo, monkeypatch, capsys)
     assert code == 0, err
+
+
+# ---- text files: chars and docs boilerplate ----
+
+BADGE = "\U0001F916 Generated with [Claude Code](https://claude.com/claude-code)"
+
+
+def test_check_finds_hidden_characters_and_boilerplate_in_tracked_files(repo, monkeypatch, capsys):
+    repo.commit("Initial\n", {"README.md": f"Hi\u200b\n\n{BADGE}\n", "src/a.py": "x = 1\u202e\n"})
+    code, out, _ = run(repo, monkeypatch, capsys, "--json")
+    data = json.loads(out)
+    assert code == data["exit_code"] == 1
+    kinds = {(f["kind"], f["rule"]): f for f in data["findings"]}
+    assert kinds[("chars", "zero-width")]["paths"] == ["README.md"]
+    assert kinds[("chars", "bidi")]["blocking"] is True
+    assert kinds[("docs", "*Generated with [Claude Code]*")]["paths"] == ["README.md"]
+    zw = next(c for c in data["chars"] if c["codepoint"] == "U+200B")
+    assert (zw["path"], zw["line"], zw["col"], zw["name"]) == ("README.md", 1, 3, "ZERO WIDTH SPACE")
+    assert "\\u200b" in zw["context"]
+    assert data["docs"][0]["path"] == "README.md" and data["docs"][0]["line"] == 3
+    assert data["scope"]["text_files_scanned"] == 2
+
+
+def test_check_text_output_escapes_and_points_at_scrub_docs(repo, monkeypatch, capsys):
+    repo.commit("Initial\n", {"a.md": "x\u202ey\n"})
+    code, out, _ = run(repo, monkeypatch, capsys)
+    assert code == 1
+    assert "a.md:1:2 U+202E" in out and "BLOCKING" in out and "\u202e" not in out
+    assert "scrub docs --apply" in out
+
+
+def test_noted_nbsp_alone_is_clean_and_listed(repo, monkeypatch, capsys):
+    repo.commit("Initial\n", {"kaina.md": "10\u00a0\u20ac\n"})
+    code, out, _ = run(repo, monkeypatch, capsys)
+    assert code == 0, out
+    assert "noted nbsp" in out
+
+
+def test_check_range_reads_files_from_the_tip_of_the_range(repo, monkeypatch, capsys):
+    repo.commit("Old\n", {"old.md": "a\u200bb\n"})
+    repo.commit("New\n", {"new.md": "clean\n"})
+    assert run(repo, monkeypatch, capsys, "HEAD~1..HEAD")[0] == 0
+    assert run(repo, monkeypatch, capsys)[0] == 1
+    repo.commit("Newer\n", {"new.md": "dirty\u2066\n"})
+    assert run(repo, monkeypatch, capsys, "HEAD~1..HEAD")[0] == 1

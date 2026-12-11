@@ -102,6 +102,8 @@ def cmd_hook(args) -> int:
     name, rest = (args.hook_args[0], args.hook_args[1:]) if args.hook_args else ("", [])
     if name == "commit-msg" and len(rest) == 1:
         return hooks.run_commit_msg(root, Path(rest[0]))
+    if name == "pre-commit":
+        return hooks.run_pre_commit(root)
     if name == "pre-push":
         return hooks.run_pre_push(root, sys.stdin.buffer.read())
     raise hooks.HookError(f"unknown hook invocation: {args.hook_args}")
@@ -143,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("source", help="`-` (stdin)")
     s.set_defaults(func=cmd_text)
     s = sub.add_parser("hook", parents=[common],
-                       help="install/uninstall commit-msg and pre-push hooks in this clone")
+                       help="install/uninstall commit-msg, pre-commit and pre-push hooks in this clone")
     s.add_argument("action", choices=["install", "uninstall", "run"])
     s.add_argument("hook_args", nargs="*", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_hook)
