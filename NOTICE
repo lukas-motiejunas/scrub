@@ -1,0 +1,19 @@
+scrub
+Copyright (c) 2026 Lukas Motiejūnas. MIT licence (see LICENSE).
+
+This product includes software developed by third parties:
+
+- watermarks-remover, Copyright (c) 2026 Guillaume Meyer and contributors, MIT licence.
+  Vendored in src/scrub/vendor/watermarks_remover/ from
+  https://github.com/guillaumemeyer/watermarks-remover at commit
+  c88e396a49cc95633d8c88fc94552fbb31237653. Its licence text is in that folder's LICENSE.
+
+- remove-ai-watermarks (https://github.com/wiltodelta/remove-ai-watermarks), Apache License 2.0.
+  Not included in this source tree: installed from PyPI by the optional extra scrub[wmr].
+
+- gemini-watermark-and-synthid-remover v1.17.1
+  (https://github.com/froggeric/gemini-watermark-and-synthid-remover), MIT licence.
+  Not included in this source tree: its release binary is downloaded on first use into
+  ~/.scrub/cache/gwr/ and SHA256-verified.
+
+See THIRD_PARTY.md for how scrub uses each one.
