@@ -2,8 +2,312 @@
 
 Last updated 2026-12-11. Everything under "Proven" and "Dogfood" was run on the owner's PC
 (Windows 10, git 2.45.1.windows.1, uv 0.13.13, Python 3.13.7 for scrub (Unicode 15.1 tables),
-git-filter-repo a40bce548d2c under Python 3.8.10). Nothing here was run on Linux.
+git-filter-repo a40bce548d2c under Python 3.8.10). Only the pixel-lane section below was also
+run on Linux (WSL Ubuntu 24.04), and there the whole suite ran.
 `$T` = the temp dir of a run.
+
+## The pixel lane and the bundled wmr tools (2026-12-11)
+
+The owner's decision: the "wmr" capabilities live INSIDE scrub, installed, called and cached by
+scrub, on Windows and Linux. `[media] pixel = "off" | "reencode" | "wmr"` (default `off`; the
+media lane had no re-encode, so it was added), `[reencode]`, `[wmr]`, `scrub media --verify`,
+`scrub cache list|fetch|clear`. README "Pixels" has the user-facing description.
+
+| Upstream | How it is in scrub | Measured |
+| --- | --- | --- |
+| guillaumemeyer/watermarks-remover @ `c88e396a49cc` (MIT) | vendored: `service/scripts/image_meta.py` + `common.py` + `LICENSE` in `src/scrub/vendor/watermarks_remover/`, taken with `git show` from the pinned commit (the checkout had CRLF from autocrlf; the blobs are LF). One local change, marked on the line: `from common import (` -> `from .common import (`. Called as code (`strip_*`, `inspect_*`), never `clean_image`/`inspect_image` (those run exiftool/c2patool if on PATH). | `common.py` and `LICENSE` byte-identical to upstream (`cmp`); `diff` of `image_meta.py` = that one line |
+| wiltodelta/remove-ai-watermarks (Apache-2.0) | optional extra `scrub[wmr]` = `remove-ai-watermarks[visible]>=0.90.0` + `pillow>=10.0`; called as a library (`api.remove_visible_detailed`, fill `backend="cv2"`; `identify(...).to_dict()`); a copy outside `sys.prefix` is refused | uv.lock pins 0.90.0. Dev venv site-packages 26 MB -> 514 MB (c2pa 303 MB, cv2 126 MB, numpy 43 MB, the package 3.7 MB); the installed tool env is 504 MB. WSL venv (Python 3.12): 328 MB. |
+| froggeric/gemini-watermark-and-synthid-remover v1.17.1 (MIT) | release binary, downloaded by scrub into `~/.scrub/cache/gwr/1.17.1/<platform>/`, SHA256-pinned in `src/scrub/pixel/gwr.py` | assets checked in the release list: `wmr-windows-x86_64.zip` **68,994,770 bytes**, `wmr-linux-x86_64.tar.gz` **115,303,857 bytes** (also present, not pinned: macos-arm64 56,276,779, macos-x86_64 54,671,307). Unpacked: 134,179,557 bytes (Windows), 258,413,165 bytes (Linux). |
+
+**Pins, honestly:** I computed them myself from the assets I downloaded today (`sha256sum`), and
+the archive digests equal the `sha256:` digests GitHub lists for the release assets (`gh release
+view --json assets`). The per-file pins (wmr.exe, onnxruntime*.dll, wmr, libonnxruntime.so.1.27.1,
+migan_pipeline_v2.onnx, plus the `libonnxruntime.so.1` symlink) were hashed after extraction,
+on Windows and in WSL. Nothing is signed by upstream; the pins prove "the same bytes as on
+2026-12-11", not "the bytes the author built".
+
+`raiw invisible` is CUDA-only and needs its `qwen-zimage` extra (torch, diffusers, big models),
+so the `invisible` backend is gwr `synthid` only. The 7.3 GB SynthID models were never fetched.
+
+### Tests
+
+- Windows: `uv run pytest -q` -> **402 passed in 136.36s**, 0 skipped (363 before + 39 new:
+  `test_pixel_config` 4, `test_pixel_reencode` 9, `test_pixel_wmr` 12, `test_cache` 10,
+  `test_vendor` 4). The 3 gwr-marked and 2 raiw-marked tests ran for real (gwr fetched into
+  `~/.scrub/cache` by `scrub cache fetch --apply`).
+- Linux (WSL Ubuntu 24.04.5, kernel 6.18.58.1-microsoft-standard-WSL2, Python 3.12.3, uv 0.13.9,
+  git 2.43.0), a fresh `git clone` of 16a23bb in `~/scrub-wmr-linux`, `uv sync --extra wmr`:
+  first run **13 failed, 388 passed, 1 skipped**. All 13 are `tests/test_history.py`, and the
+  same 13 fail at `eac71af` (before this work): git-filter-repo is not installed in WSL
+  (`scrub: error: git-filter-repo not found (tried: git filter-repo; py -3.8 ...)`). With
+  `uv pip install git-filter-repo` into that clone's own venv (a40bce548d2c): **401 passed,
+  1 skipped in 38.66s**; the skip is `test_check.py:123: CreateProcess searches cwd only on
+  Windows`. The gwr and raiw tests ran for real there too.
+- Hand mutation (one line each, Windows): dropping `--regen-no-download`, dropping the HOME
+  redirect, skipping the per-file hash check, skipping the archive path check, skipping the
+  size check: all caught. Ignoring the re-scan result **survived** at first; the new
+  `test_a_rescan_that_still_finds_ai_metadata_restores_the_original` catches it now, and it
+  exposed a real bug (below).
+- `scrub check` on this repo with the reinstalled tool (`uv tool install --force ".[wmr]"`):
+  exit 0, 37 commits, 78 paths, 72 text files; `src/scrub/vendor/` is skipped by this repo's
+  `[chars] skip vendor/` (5 files; `test_self_honesty.py` still scans them: no raw hidden
+  characters).
+
+### Real clean runs (`scrub media m.png --apply --verify`, demo script outside the repo)
+
+The test image is drawn with Pillow (tests/pixelfix.py): an 800x600 gradient with a white
+four-point sparkle, 48 px, alpha 50%, 32 px from the bottom-right corner, plus an AI `Software`
+text chunk and a fake C2PA `caBX` chunk. It is our drawing, not Google's alpha map. `$T` is the
+run's temp folder. The last line of each run is measured by the demo, not by scrub.
+
+Windows 10 (`uv run python -I demo.py <repo>`):
+
+```text
+# Windows 10 AMD64, Python 3.13.7
+
+## raiw visible + metadata  (exit 0)
+$ scrub media m.png --apply --verify
+scrub 0.1.0 media | scrub-demo-eeam7406 | mode privacy | config: $T\scrub.toml
+pixel = wmr, reason: demo: our own drawn test mark; backends: visible, metadata; visible_engine: raiw; allow_model_download: false (JPEG, PNG and WebP; videos get the metadata strip only)
+m.png  [png, privacy] cleaned: 12900 -> 262349 bytes; verify: ok
+    pixel: visible-mark removal by remove-ai-watermarks 0.90.0 (cv2 fill): Google Gemini visible watermark (sparkle); its post-fill check: cleaned
+        remove-ai-watermarks said: C2PA reader failed to open C:\Users\<user>\AppData\Local\Temp\scrub-pixel-de3fwhvw\0-in.png: _C2paVerify: Verify: expected JUMD
+    pixel: AI-metadata removal by watermarks-remover (vendored c88e396): no PNG metadata chunks removed (already clean or none matched)
+    re-scan by watermarks-remover: no C2PA or AI metadata found
+    verify, raiw identify before: is_ai_generated=True, platform='Google Gemini family (visible sparkle detected)', confidence='medium', watermarks=['C2PA Content Credentials (unknown signer)', 'Google Gemini visible watermark (sparkle; confidence 0.62)']
+        remove-ai-watermarks said: C2PA reader failed to open C:\Users\<user>\AppData\Local\Temp\scrub-verify-4xh2nupa\image.png: _C2paVerify: Verify: expected JUMD
+    verify, gwr detect before: [2026-12-11 03:35:16.093] [info] [VISIBLE V2] DETECTED (confidence: 50.7%) | [2026-12-11 03:35:16.093] [info]   Region: (726, 526) 36x36 | [2026-12-11 03:35:16.093] [info] [VISIBLE V1] not detected (30.5%)
+    verify, raiw identify after: is_ai_generated=None, platform=None, confidence='none', watermarks=[]
+    verify, gwr detect after: [2026-12-11 03:35:16.881] [info] [VISIBLE V2] not detected (1.3%) | [2026-12-11 03:35:16.881] [info] [VISIBLE V1] not detected (8.7%)
+
+-- Changed --
+  - pixel lane (wmr)       1 file
+-- Protected / skipped --
+  (nothing)
+-- Undo --
+  Originals are in $T\.scrub\backup\20261211T013516Z (same relative paths). To undo, copy them back:
+    python -c "import shutil; shutil.copytree(r'$T\.scrub\backup\20261211T013516Z', r'$T', dirs_exist_ok=True)"
+[measured by the demo with Pillow] file unchanged: False; mean |RGB change| inside the mark box 7.65, elsewhere 0.000 (0..255)
+
+## gwr visible + metadata  (exit 0)
+$ scrub media m.png --apply --verify
+scrub 0.1.0 media | scrub-demo-9q88771z | mode privacy | config: $T\scrub.toml
+pixel = wmr, reason: demo: our own drawn test mark; backends: visible, metadata; visible_engine: gwr; allow_model_download: false (JPEG, PNG and WebP; videos get the metadata strip only)
+m.png  [png, privacy] cleaned: 12900 -> 7967 bytes; verify: ok
+    pixel: visible-mark removal by gwr 1.17.1: [2026-12-11 03:35:19.404] [info] Visible watermark detected (50.7%, V2) at (726,526) size=36, removing...
+    pixel: AI-metadata removal by watermarks-remover (vendored c88e396): no PNG metadata chunks removed (already clean or none matched)
+    re-scan by watermarks-remover: no C2PA or AI metadata found
+    verify, raiw identify before: is_ai_generated=True, platform='Google Gemini family (visible sparkle detected)', confidence='medium', watermarks=['C2PA Content Credentials (unknown signer)', 'Google Gemini visible watermark (sparkle; confidence 0.62)']
+        remove-ai-watermarks said: C2PA reader failed to open C:\Users\<user>\AppData\Local\Temp\scrub-verify-p7qix3gz\image.png: _C2paVerify: Verify: expected JUMD
+    verify, gwr detect before: [2026-12-11 03:35:20.258] [info] [VISIBLE V2] DETECTED (confidence: 50.7%) | [2026-12-11 03:35:20.258] [info]   Region: (726, 526) 36x36 | [2026-12-11 03:35:20.258] [info] [VISIBLE V1] not detected (30.5%)
+    verify, raiw identify after: is_ai_generated=None, platform=None, confidence='none', watermarks=[]
+    verify, gwr detect after: [2026-12-11 03:35:20.848] [info] [VISIBLE V2] not detected (7.0%) | [2026-12-11 03:35:20.849] [info] [VISIBLE V1] not detected (4.0%)
+
+-- Changed --
+  - pixel lane (wmr)       1 file
+-- Protected / skipped --
+  (nothing)
+-- Undo --
+  Originals are in $T\.scrub\backup\20261211T013520Z (same relative paths). To undo, copy them back:
+    python -c "import shutil; shutil.copytree(r'$T\.scrub\backup\20261211T013520Z', r'$T', dirs_exist_ok=True)"
+[measured by the demo with Pillow] file unchanged: False; mean |RGB change| inside the mark box 6.41, elsewhere 0.000 (0..255)
+
+## gwr invisible (no models, download not allowed)  (exit 2)
+$ scrub media m.png --apply --verify
+scrub 0.1.0 media | scrub-demo-eswpzso_ | mode privacy | config: $T\scrub.toml
+pixel = wmr, reason: demo: our own drawn test mark; backends: invisible; visible_engine: raiw; allow_model_download: false (JPEG, PNG and WebP; videos get the metadata strip only)
+m.png  [png, privacy] error: 12900 bytes; verify: not run
+    pixel lane: gwr `synthid <in> -o <out> --keep-provenance --no-update-check --no-progress --regen-no-download` exited 1: [2026-12-11 03:35:21.669] [warning] regen: model/VAE absent and download disabled | [2026-12-11 03:35:21.669] [warning] SynthID regen unavailable (no model/backend); image unchanged. | [2026-12-11 03:35:21.669] [warning] SynthID regen did not complete (no model/backend, or it failed); output is unchanged.; untouched
+
+-- Changed --
+  (nothing)
+-- Protected / skipped --
+  = m.png                  ERROR: pixel lane: gwr `synthid <in> -o <out> --keep-provenance --no-update-check --no-progress --regen-no-download` exited 1: [2026-12-11 03:35:21.669] [warning] regen: model/VAE absent and download disabled | [2026-12-11 03:35:21.669] [warning] SynthID regen unavailable (no model/backend); image unchanged. | [2026-12-11 03:35:21.669] [warning] SynthID regen did not complete (no model/backend, or it failed); output is unchanged.; untouched
+-- Undo --
+  (nothing to undo)
+[measured by the demo with Pillow] file unchanged: True; mean |RGB change| inside the mark box 0.00, elsewhere 0.000 (0..255)
+```
+
+Linux (WSL Ubuntu 24.04, same demo, after `scrub cache fetch --apply`):
+
+```text
+# Linux 6.18.58.1-microsoft-standard-WSL2 x86_64, Python 3.12.3
+
+## raiw visible + metadata  (exit 0)
+$ scrub media m.png --apply --verify
+scrub 0.1.0 media | scrub-demo-clx1gofb | mode privacy | config: $T/scrub.toml
+pixel = wmr, reason: demo: our own drawn test mark; backends: visible, metadata; visible_engine: raiw; allow_model_download: false (JPEG, PNG and WebP; videos get the metadata strip only)
+m.png  [png, privacy] cleaned: 7431 -> 262349 bytes; verify: ok
+    pixel: visible-mark removal by remove-ai-watermarks 0.90.0 (cv2 fill): Google Gemini visible watermark (sparkle); its post-fill check: cleaned
+        remove-ai-watermarks said: C2PA reader failed to open /tmp/scrub-pixel-7osix80p/0-in.png: _C2paVerify: Verify: expected JUMD
+    pixel: AI-metadata removal by watermarks-remover (vendored c88e396): no PNG metadata chunks removed (already clean or none matched)
+    re-scan by watermarks-remover: no C2PA or AI metadata found
+    verify, raiw identify before: is_ai_generated=True, platform='Google Gemini family (visible sparkle detected)', confidence='medium', watermarks=['C2PA Content Credentials (unknown signer)', 'Google Gemini visible watermark (sparkle; confidence 0.62)']
+        remove-ai-watermarks said: C2PA reader failed to open /tmp/scrub-verify-7gu3bjmd/image.png: _C2paVerify: Verify: expected JUMD
+    verify, gwr detect before: [2026-12-11 03:32:30.954] [info] [VISIBLE V2] DETECTED (confidence: 50.7%) | [2026-12-11 03:32:30.954] [info]   Region: (726, 526) 36x36 | [2026-12-11 03:32:30.954] [info] [VISIBLE V1] not detected (30.5%)
+    verify, raiw identify after: is_ai_generated=None, platform=None, confidence='none', watermarks=[]
+    verify, gwr detect after: [2026-12-11 03:32:31.578] [info] [VISIBLE V2] not detected (1.3%) | [2026-12-11 03:32:31.579] [info] [VISIBLE V1] not detected (8.7%)
+
+-- Changed --
+  - pixel lane (wmr)       1 file
+-- Protected / skipped --
+  (nothing)
+-- Undo --
+  Originals are in $T/.scrub/backup/20261211T013230Z (same relative paths). To undo, copy them back:
+    python -c "import shutil; shutil.copytree(r'$T/.scrub/backup/20261211T013230Z', r'$T', dirs_exist_ok=True)"
+[measured by the demo with Pillow] file unchanged: False; mean |RGB change| inside the mark box 7.65, elsewhere 0.000 (0..255)
+
+## gwr visible + metadata  (exit 0)
+$ scrub media m.png --apply --verify
+scrub 0.1.0 media | scrub-demo-4fvbjheh | mode privacy | config: $T/scrub.toml
+pixel = wmr, reason: demo: our own drawn test mark; backends: visible, metadata; visible_engine: gwr; allow_model_download: false (JPEG, PNG and WebP; videos get the metadata strip only)
+m.png  [png, privacy] cleaned: 7431 -> 7967 bytes; verify: ok
+    pixel: visible-mark removal by gwr 1.17.1: [2026-12-11 03:32:32.529] [info] Visible watermark detected (50.7%, V2) at (726,526) size=36, removing...
+    pixel: AI-metadata removal by watermarks-remover (vendored c88e396): no PNG metadata chunks removed (already clean or none matched)
+    re-scan by watermarks-remover: no C2PA or AI metadata found
+    verify, raiw identify before: is_ai_generated=True, platform='Google Gemini family (visible sparkle detected)', confidence='medium', watermarks=['C2PA Content Credentials (unknown signer)', 'Google Gemini visible watermark (sparkle; confidence 0.62)']
+        remove-ai-watermarks said: C2PA reader failed to open /tmp/scrub-verify-8p9wl90h/image.png: _C2paVerify: Verify: expected JUMD
+    verify, gwr detect before: [2026-12-11 03:32:33.394] [info] [VISIBLE V2] DETECTED (confidence: 50.7%) | [2026-12-11 03:32:33.394] [info]   Region: (726, 526) 36x36 | [2026-12-11 03:32:33.394] [info] [VISIBLE V1] not detected (30.5%)
+    verify, raiw identify after: is_ai_generated=None, platform=None, confidence='none', watermarks=[]
+    verify, gwr detect after: [2026-12-11 03:32:34.306] [info] [VISIBLE V2] not detected (7.0%) | [2026-12-11 03:32:34.306] [info] [VISIBLE V1] not detected (4.0%)
+
+-- Changed --
+  - pixel lane (wmr)       1 file
+-- Protected / skipped --
+  (nothing)
+-- Undo --
+  Originals are in $T/.scrub/backup/20261211T013233Z (same relative paths). To undo, copy them back:
+    python -c "import shutil; shutil.copytree(r'$T/.scrub/backup/20261211T013233Z', r'$T', dirs_exist_ok=True)"
+[measured by the demo with Pillow] file unchanged: False; mean |RGB change| inside the mark box 6.41, elsewhere 0.000 (0..255)
+
+## gwr invisible (no models, download not allowed)  (exit 2)
+$ scrub media m.png --apply --verify
+scrub 0.1.0 media | scrub-demo-mbotqkf2 | mode privacy | config: $T/scrub.toml
+pixel = wmr, reason: demo: our own drawn test mark; backends: invisible; visible_engine: raiw; allow_model_download: false (JPEG, PNG and WebP; videos get the metadata strip only)
+m.png  [png, privacy] error: 7431 bytes; verify: not run
+    pixel lane: gwr `synthid <in> -o <out> --keep-provenance --no-update-check --no-progress --regen-no-download` exited 1: [2026-12-11 03:32:35.659] [warning] regen: model/VAE absent and download disabled | [2026-12-11 03:32:35.659] [warning] SynthID regen unavailable (no model/backend); image unchanged. | [2026-12-11 03:32:35.659] [warning] SynthID regen did not complete (no model/backend, or it failed); output is unchanged.; untouched
+
+-- Changed --
+  (nothing)
+-- Protected / skipped --
+  = m.png                  ERROR: pixel lane: gwr `synthid <in> -o <out> --keep-provenance --no-update-check --no-progress --regen-no-download` exited 1: [2026-12-11 03:32:35.659] [warning] regen: model/VAE absent and download disabled | [2026-12-11 03:32:35.659] [warning] SynthID regen unavailable (no model/backend); image unchanged. | [2026-12-11 03:32:35.659] [warning] SynthID regen did not complete (no model/backend, or it failed); output is unchanged.; untouched
+-- Undo --
+  (nothing to undo)
+[measured by the demo with Pillow] file unchanged: True; mean |RGB change| inside the mark box 0.00, elsewhere 0.000 (0..255)
+```
+
+The Linux fetch, and where gwr's own cache went (WSL `~/.cache/wmr` does not exist):
+
+```text
+scrub 0.1.0 cache fetch | /home/<user>/.scrub/cache
+downloaded wmr-linux-x86_64.tar.gz (115,303,857 bytes), SHA256 verified, into /home/<user>/.scrub/cache/gwr/1.17.1/linux-x86_64
+
+-- Changed --
+  - gwr 1.17.1 linux-x86_64   downloaded
+-- Protected / skipped --
+  = models                    the SynthID models are never fetched here; only a `scrub media` run with [wmr] allow_model_download = true fetches them
+-- Undo --
+  scrub cache clear --apply
+
+real	0m4.856s
+user	0m2.759s
+sys	0m0.698s
+== scrub cache list
+scrub 0.1.0 cache list | /home/<user>/.scrub/cache
+gwr/1.17.1/linux-x86_64  258,413,165 bytes (258.4 MB)  verified (every file matches its SHA256 pin)
+
+-- Changed --
+  (nothing)
+-- Protected / skipped --
+  = cache                  list only reads; nothing changes
+-- Undo --
+  (nothing to undo)
+$ ls ~/.cache | grep wmr || echo "no ~/.cache/wmr"; find ~/.scrub/cache/gwr/home -maxdepth 3
+no ~/.cache/wmr
+/home/<user>/.scrub/cache/gwr/home
+/home/<user>/.scrub/cache/gwr/home/.cache
+/home/<user>/.scrub/cache/gwr/home/.cache/wmr
+```
+
+What these show, and no more: both engines changed the corner (mean |RGB change| 7.65 raiw,
+6.41 gwr; 0.000 elsewhere), and both detectors, which flagged the drawn mark before, flag
+nothing after. Neither proves anything about a real Gemini image. On these outputs the
+`metadata` step found nothing left to drop because the pixel tools write a new file
+without metadata (OpenCV); the re-scan confirms it. The SynthID step failed closed, as
+designed, with gwr's own words and the file untouched.
+
+### Pixel lane: not checked
+
+- **A real Gemini/Veo image**: none here. Only our drawn look-alike was cleaned.
+- **SynthID regeneration**: never ran (no models; fetching 7.3 GB was not approved). The
+  `allow_model_download = true` path, where the models land (expected under
+  `~/.scrub/cache/gwr/home`, by the HOME/XDG/LOCALAPPDATA redirect) and the run time are
+  not measured.
+- **raiw's PNG output is large**: 12,900 -> 262,349 bytes on the demo image (OpenCV's PNG
+  writer). Not re-compressed by scrub.
+- **JPEG and WebP through raiw/gwr**: only PNG ran through the real backends; JPEG/WebP went
+  through `reencode` and the metadata backend only.
+- **C2PA**: the fixture's caBX is a structural fake (raiw says "expected JUMD"), not a signed
+  manifest.
+- **macOS, Linux arm64, Windows arm64**: not pinned, so gwr is unavailable there (clear error).
+- **gwr's network silence**: `--no-update-check` and `WMR_NO_UPDATE_CHECK=1` are passed; no
+  packet capture was done. raiw with the cv2 fill made no visible writes in `~` (checked with
+  `find ~ -newer`), network not captured either.
+- **Hooks**: `scrub check` and the pre-commit hook never run the lane (one test proves the
+  hook commits a file unchanged with `pixel = "reencode"`); a mixed media+pixel repo workflow
+  was not dogfooded.
+
+### Pixel lane: ASSUMED (decided during the build)
+
+1. `[reencode]` and `[wmr]` are top-level tables (as `[wmr]` was specified); `[media] pixel`
+   selects one. `scrub init` writes both with `pixel = "off"`.
+2. `[wmr] backends` default is `["metadata", "visible"]`, not all three: `invisible` without
+   models can only fail. Run order is fixed (visible, invisible, metadata) whatever order the
+   list has; the report shows the list as written.
+3. `visible_engine = "raiw" | "gwr"` (default raiw: no download) picks the one visible
+   backend; the spec named both tools for "visible".
+4. The `metadata` backend runs upstream's "less aggressive" mode (`strip_all_*=False`: only
+   C2PA/AI-looking parts), then scrub's own privacy strip runs as always. It removes AI
+   provenance whatever `[media] provenance` says; the required reason covers that.
+5. `reencode` keeps the ICC profile and orientation, and skips (untouched) a file with a C2PA
+   manifest while `provenance = "keep"`, like the video rule. `wmr` does not skip it.
+6. The lane is images only (JPEG, PNG, WebP, one frame). GIF and animations skip the lane and
+   are still stripped; videos get the metadata strip only.
+7. A dry run runs visible and metadata steps in a temp folder outside the repo, but downloads
+   nothing and does not run SynthID; it says so per file.
+8. `scrub cache fetch` was added (dry run until `--apply`) next to `list|clear`, so the binary
+   can be fetched once on purpose (tests and the Linux laptop use it).
+9. Cache root `~/.scrub/cache`, overridable by `SCRUB_CACHE_DIR` (the tests use it).
+10. "Verify before every run" = every pinned file is re-hashed before gwr starts, memoised
+    within one scrub process while size and mtime are unchanged.
+11. A tampered cache is not repaired silently: fetch refuses and says `scrub cache clear
+    --apply` first. `cache list` exits 1 on a MISMATCH.
+12. gwr runs with HOME, USERPROFILE, XDG_CACHE_HOME, LOCALAPPDATA, APPDATA pointed into
+    `~/.scrub/cache/gwr/home` (measured: without it, a `synthid` call created an empty
+    `~/.cache/wmr`, which I then removed), `WMR_NO_UPDATE_CHECK=1`, `WMR_NO_GUI=1`, and
+    `WMR_REGEN_MODEL`/`WMR_REGEN_VAE`/`WMR_MIGAN_MODEL` removed from its environment.
+13. gwr is called with `--keep-provenance` (pixels only; metadata is the metadata backend's job).
+14. "Report verbatim": gwr's log lines are quoted whole (timestamps included), except its
+    `Loading:`/`Saved:`/`Image:` lines that only echo temp paths. raiw's warnings are captured
+    from its logger and quoted; its identify verdict is shown as four fields in text and in
+    full in `--json`.
+15. The report never says "watermark removed" (tests assert it); raiw's own post-fill status is
+    quoted as "its post-fill check: cleaned".
+16. `required-environments` (Windows x86_64, Linux x86_64) was added to `[tool.uv]`: without it
+    uv chose c2pa-python 0.38.2, which has macOS wheels only. 0.38.0 is locked.
+17. On Linux, gwr needs `libgomp1` (it links `libgomp.so.1`; present on Ubuntu 24.04).
+
+### Pixel lane: my own corrections
+
+- I vendored from a CRLF checkout first (autocrlf), so every line differed from upstream; I
+  re-took the files with `git show HEAD:<path>` and re-diffed: one line differs.
+- A probe run of gwr `synthid` created an empty `~/.cache/wmr` outside the fence; I removed it
+  (`rmdir`, it was empty) and added the HOME redirect, then measured that it holds on both OSes.
+- The re-scan mutation survived; writing its test found that when neither the lane nor the
+  strip changed a byte, `process_image` took the "clean" path and ignored the re-scan, so a
+  file whose AI metadata survived would have been called clean. Fixed before the commit.
+- raiw's `identify` warning printed straight to stderr outside the report in `--verify`; it
+  is now captured and quoted like the visible step's warnings.
 
 ## Merge of `media` into `master` (2026-12-11)
 
@@ -671,7 +975,8 @@ SoundHandler, `language` = und, `vendor_id`), which scrub's verify allows by val
 - **A uuid XMP box in an mp4**: detection is written; no fixture goes through ffmpeg with one.
 - **Video in the pre-commit hook** and in `scrub check` ranges: written, not tested.
 - **ffmpeg on PATH** (non-WSL): the code path exists; this PC has none, so only WSL ran.
-- **Linux**: not run. **Large files**: the largest test file is the 45 KB clip.
+- **Linux**: the media tests passed in WSL Ubuntu 24.04 with the whole suite (2026-12-11, see
+  the pixel-lane section). **Large files**: the largest test file is the 45 KB clip.
 - **Symlinked media files** are skipped by code; no test (Windows symlinks need privileges).
 
 ### Media: ASSUMED (decided during the build)
@@ -723,7 +1028,9 @@ SoundHandler, `language` = und, `vendor_id`), which scrub's verify allows by val
 
 ## Not checked
 
-- **Linux**: no run at all. The `python3` shebang path, file modes and the hooks are untested there.
+- **Linux**: the whole suite passed in WSL Ubuntu 24.04 (see the pixel-lane section; it needs
+  git-filter-repo installed, else the 13 history tests fail). Not run on a real Linux machine;
+  the hooks there ran only inside the tests.
 - **Signed commits/tags**: not tested. filter-repo drops signatures (per its docs, not measured).
 - **`git worktree` checkouts, submodules, bare repos, non-UTF-8 commit encodings, and a
   `core.commentChar` other than `#`**: not tested.
