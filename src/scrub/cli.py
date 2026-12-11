@@ -9,6 +9,7 @@ from pathlib import Path
 
 from scrub import __version__, config, gitx, hooks
 from scrub.check import run_check
+from scrub.docs_cmd import DocsError, run_docs, run_text
 from scrub.history import HistoryError, run_history
 from scrub.report import Report, safe
 from scrub.worktree import ProtectedPathError, run_worktree
@@ -69,6 +70,26 @@ def cmd_git(args) -> int:
     return 0
 
 
+def cmd_docs(args) -> int:
+    root = _repo()
+    cfg = _config(args, root)
+    code, report = run_docs(root, cfg, args.paths, Path.cwd(), apply=args.apply,
+                            staged=args.staged)
+    print(report.render())
+    return code
+
+
+def cmd_text(args) -> int:
+    if args.source != "-":
+        raise DocsError("scrub text reads stdin only: `scrub text -`. For files use scrub docs.")
+    cfg = _config(args, _root())
+    out, report = run_text(cfg, sys.stdin.buffer.read())
+    sys.stdout.buffer.write(out)
+    sys.stdout.flush()
+    print(report.render(), file=sys.stderr)
+    return 0
+
+
 def cmd_hook(args) -> int:
     root = _repo()
     if args.action == "install":
@@ -108,6 +129,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yes", action="store_true",
                    help="with --history --apply: skip typing the repo name (for scripts)")
     s.set_defaults(func=cmd_git)
+    s = sub.add_parser("docs", parents=[common],
+                       help="hidden characters in every tracked text file + [docs] boilerplate")
+    s.add_argument("paths", nargs="*", help="limit to these paths (default: all tracked files)")
+    s.add_argument("--apply", action="store_true", help="act (default is a dry run)")
+    s.add_argument("--all-text", action="store_true",
+                   help="alias kept for clarity: chars always cover every text file")
+    s.add_argument("--staged", action="store_true",
+                   help="work on the staged blobs (what the pre-commit hook does)")
+    s.set_defaults(func=cmd_docs)
+    s = sub.add_parser("text", parents=[common],
+                       help="filter stdin to stdout with the same rules (PR bodies, messages)")
+    s.add_argument("source", help="`-` (stdin)")
+    s.set_defaults(func=cmd_text)
     s = sub.add_parser("hook", parents=[common],
                        help="install/uninstall commit-msg and pre-push hooks in this clone")
     s.add_argument("action", choices=["install", "uninstall", "run"])
@@ -124,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except (config.ConfigError, gitx.GitError, ProtectedPathError, HistoryError,
-            hooks.HookError) as e:
+            hooks.HookError, DocsError) as e:
         text = "\n".join(safe(line) for line in str(e).splitlines())
         print(f"scrub: error: {text}", file=sys.stderr)
         return 2

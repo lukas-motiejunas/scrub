@@ -223,3 +223,8 @@ def make_cleaner(trailer_patterns, line_patterns):
 def compile_line(pattern):
     """Public: the whole-line glob rule, shared with scrub's docs patterns."""
     return _compile_line(pattern)
+
+
+def drop_lines(lines, doomed):
+    """Public: remove line indexes and mend the blank lines the removal broke (see _drop)."""
+    return _drop(lines, doomed)
