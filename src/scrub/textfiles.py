@@ -299,9 +299,11 @@ def modified(root: Path, paths_: list[str]) -> list[str]:
 
 def restage(root: Path, results: list[FileResult]) -> list[str]:
     """Write each result's cleaned content as a new blob into the index (pre-commit strip).
-    The working-tree file is updated too, but only when it is byte-identical to the staged
-    blob (no unstaged edits, no line-ending filter): otherwise it is left as it is and its
-    path is returned, so the caller can say so."""
+    The working-tree file is updated too, but only when it holds exactly the staged content:
+    byte-identical, or identical but for CRLF line ends where the blob has LF (core.autocrlf,
+    Git for Windows' default; then the cleaned content is written back with CRLF). Otherwise
+    (unstaged edits, another filter) it is left as it is and its path is returned, so the
+    caller can say so."""
     left = []
     lines = []
     for r in results:
@@ -309,8 +311,13 @@ def restage(root: Path, results: list[FileResult]) -> list[str]:
                        input=r.after).stdout.decode().strip()
         lines.append(f"{r.mode} {sha}\t{r.path}")
         f = root / r.path
-        if f.is_file() and not f.is_symlink() and f.read_bytes() == r.before:
+        disk = f.read_bytes() if f.is_file() and not f.is_symlink() else None
+        if disk == r.before:
             write_atomic(f, r.after)
+        elif (disk is not None and b"\r\n" not in r.before and b"\r\n" in disk
+              and disk.replace(b"\r\n", b"\n") == r.before
+              and disk.count(b"\r\n") == disk.count(b"\n")):
+            write_atomic(f, r.after.replace(b"\n", b"\r\n"))
         else:
             left.append(r.path)
     if lines:

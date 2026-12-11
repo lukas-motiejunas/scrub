@@ -314,3 +314,16 @@ def test_pre_push_refuses_a_bidi_added_and_removed_inside_the_push(repo, monkeyp
     p = subprocess.run(["git", "push", "-q", str(bare), "main"], cwd=repo.root, capture_output=True)
     assert p.returncode != 0
     assert b"U+202E" in p.stdout + p.stderr
+
+
+def test_pre_commit_strip_with_autocrlf_cleans_the_crlf_working_copy_too(repo, monkeypatch, capsys):
+    """Git for Windows' default core.autocrlf=true: the working copy is CRLF, the blob LF."""
+    repo.git("config", "core.autocrlf", "true")
+    install(repo, monkeypatch, capsys)
+    (repo.root / "a.md").write_bytes(b"one\xe2\x80\x8b\r\ntwo\r\n")
+    repo.git("add", "a.md")
+    p = subprocess.run(["git", "commit", "-q", "-m", "Add"], cwd=repo.root, capture_output=True)
+    assert p.returncode == 0, p.stderr
+    assert committed(repo, "a.md") == "one\ntwo\n"
+    assert (repo.root / "a.md").read_bytes() == b"one\r\ntwo\r\n"
+    assert repo.git("status", "--porcelain") == ""
