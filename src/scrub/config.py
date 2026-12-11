@@ -11,10 +11,11 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from scrub import msgfilter, paths
+from scrub import chars, docs, msgfilter, paths
 
 CONFIG_NAME = "scrub.toml"
 HOOK_MODES = ("off", "warn", "strip", "block")
+DOCS_HOOK_MODES = ("warn", "strip", "block")
 WHOLE_CLAUDE_DIR = [".claude/", "CLAUDE.md"]
 
 # The approved MVP defaults. `scrub init` renders exactly these (a test loads them back).
@@ -27,6 +28,20 @@ DEFAULTS: dict = {
     "keep_paths": [".claude/settings.json", ".claude/hooks/"],
     "hook": "strip",
     "backup_dir": "~/.scrub/backups",
+    # Tables last: TOML puts every key after a [table] header into that table.
+    "docs": {
+        "include": ["**/*.md", ".github/**/*.md", "**/*.txt"],
+        "patterns": ["*Generated with [Claude Code]*", "*Generated with Claude Code*"],
+        "hook": "strip",
+    },
+    "chars": {
+        "mode": "safe",
+        "nbsp": "report",
+        "spaces": "normalise",
+        "bom_at_start": "remove",
+        "skip": ["vendor/", "third_party/", "node_modules/", "*.min.*", "*.lock", "uv.lock",
+                 "package-lock.json"],
+    },
 }
 
 _COMMENTS = {
@@ -62,11 +77,49 @@ _COMMENTS = {
         "Where `scrub git --history --apply` writes its git bundle BEFORE rewriting.",
         "Keep it outside the repo: an in-repo backup branch gets rewritten too.",
     ],
+    "docs": [
+        "`scrub docs`: boilerplate lines to delete from the `include` files (gitignore patterns).",
+        "patterns: whole-line globs (`*` and `?` only, `[` is literal) or `re:<regex>` (searched).",
+        "Protected in code: a line with Copyright, SPDX, Licensed under, the copyright sign or",
+        "Signed-off-by is never deleted; a file where a pattern would delete one is skipped.",
+        "hook: the pre-commit hook for everything but bidi/tag characters (those always block):",
+        "warn | strip (fix the staged files and re-stage them) | block.",
+    ],
+    "chars": [
+        "The hidden-character engine. Runs on EVERY tracked text file (code, configs, docs, licence",
+        "files too: removing an invisible character never changes what a licence says).",
+        "mode: off | report | safe. Bidi controls and stray tag characters are always reported",
+        "(Trojan Source), even with mode = \"off\", and the hooks always refuse them.",
+        "nbsp: report | normalise | keep. NBSP before \u20ac is correct Lithuanian/French typography,",
+        "so the default only reports it. In code, outside string literals, safe mode normalises it.",
+        "spaces: report | normalise | keep, for the narrow/figure/thin/en/em spaces.",
+        "bom_at_start: remove | report | keep (PowerShell scripts always keep theirs).",
+        "skip: generated, vendored and lock files (gitignore patterns).",
+    ],
 }
 
 
 class ConfigError(Exception):
     pass
+
+
+@dataclass
+class DocsConfig:
+    include: list[str]
+    patterns: list[str]
+    hook: str
+
+
+@dataclass
+class CharsConfig:
+    mode: str
+    nbsp: str
+    spaces: str
+    bom_at_start: str
+    skip: list[str]
+
+    def policy(self) -> chars.Policy:
+        return chars.Policy(self.mode, self.nbsp, self.spaces, self.bom_at_start)
 
 
 @dataclass
@@ -79,6 +132,8 @@ class Config:
     hook: str
     backup_dir: Path
     source: str
+    docs: DocsConfig
+    chars: CharsConfig
 
     def cleaner(self) -> msgfilter.Cleaner:
         return msgfilter.Cleaner(self.remove_trailers, self.remove_lines)
@@ -105,15 +160,53 @@ def render_default() -> str:
     for key, value in DEFAULTS.items():
         out.append("")
         out.extend("# " + line for line in _COMMENTS[key])
-        out.append(f"{key} = {_toml_value(value)}")
+        if isinstance(value, dict):
+            out.append(f"[{key}]")
+            out.extend(f"{k} = {_toml_value(v)}" for k, v in value.items())
+        else:
+            out.append(f"{key} = {_toml_value(value)}")
     return "\n".join(out) + "\n"
 
 
-def _str_list(data: dict, key: str) -> list[str]:
-    v = data.get(key, DEFAULTS[key])
+def _str_list(data: dict, key: str, defaults: dict = DEFAULTS, where: str = "") -> list[str]:
+    v = data.get(key, defaults[key])
     if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
-        raise ConfigError(f"{key} must be a list of strings, got {v!r}")
+        raise ConfigError(f"{where}{key} must be a list of strings, got {v!r}")
     return list(v)
+
+
+def _choice(data: dict, key: str, defaults: dict, choices, where: str) -> str:
+    v = data.get(key, defaults[key])
+    if v not in choices:
+        raise ConfigError(f"{where}{key} must be one of {' | '.join(choices)}, got {v!r}")
+    return v
+
+
+def _table(data: dict, name: str, source: str) -> dict:
+    t = data.get(name, {})
+    if not isinstance(t, dict):
+        raise ConfigError(f"{source}: {name} must be a table ([{name}]), got {t!r}")
+    unknown = sorted(set(t) - set(DEFAULTS[name]))
+    if unknown:
+        raise ConfigError(f"{source}: unknown key(s) in [{name}]: {', '.join(unknown)}; "
+                          f"known: {', '.join(DEFAULTS[name])}")
+    return t
+
+
+def _docs(data: dict, source: str) -> DocsConfig:
+    t, d = _table(data, "docs", source), DEFAULTS["docs"]
+    return DocsConfig(include=_str_list(t, "include", d, "docs."),
+                      patterns=_str_list(t, "patterns", d, "docs."),
+                      hook=_choice(t, "hook", d, DOCS_HOOK_MODES, "docs."))
+
+
+def _chars(data: dict, source: str) -> CharsConfig:
+    t, d = _table(data, "chars", source), DEFAULTS["chars"]
+    return CharsConfig(mode=_choice(t, "mode", d, chars.MODES, "chars."),
+                       nbsp=_choice(t, "nbsp", d, chars.NBSP_MODES, "chars."),
+                       spaces=_choice(t, "spaces", d, chars.SPACE_MODES, "chars."),
+                       bom_at_start=_choice(t, "bom_at_start", d, chars.BOM_MODES, "chars."),
+                       skip=_str_list(t, "skip", d, "chars."))
 
 
 def load(root: Path, path: Path | None = None) -> Config:
@@ -154,11 +247,15 @@ def load(root: Path, path: Path | None = None) -> Config:
         hook=hook,
         backup_dir=Path(backup).expanduser(),
         source=source,
+        docs=_docs(data, source),
+        chars=_chars(data, source),
     )
     try:  # validate with the code that will apply the rules
         cfg.cleaner()
-        for p in cfg.remove_paths + cfg.keep_paths:
+        for p in cfg.remove_paths + cfg.keep_paths + cfg.docs.include + cfg.chars.skip:
             paths.Rule.parse(p)
+        for p in cfg.docs.patterns:
+            docs.compile_pattern(p)
     except ValueError as e:
         raise ConfigError(f"{source}: {e}") from None
     return cfg

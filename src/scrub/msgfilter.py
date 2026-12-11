@@ -218,3 +218,8 @@ def make_cleaner(trailer_patterns, line_patterns):
         return cleaner.clean(message).message
 
     return callback
+
+
+def compile_line(pattern):
+    """Public: the whole-line glob rule, shared with scrub's docs patterns."""
+    return _compile_line(pattern)

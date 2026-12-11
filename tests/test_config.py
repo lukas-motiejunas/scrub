@@ -18,6 +18,19 @@ def test_defaults_are_the_approved_mvp_values():
         "keep_paths": [".claude/settings.json", ".claude/hooks/"],
         "hook": "strip",
         "backup_dir": "~/.scrub/backups",
+        "docs": {
+            "include": ["**/*.md", ".github/**/*.md", "**/*.txt"],
+            "patterns": ["*Generated with [Claude Code]*", "*Generated with Claude Code*"],
+            "hook": "strip",
+        },
+        "chars": {
+            "mode": "safe",
+            "nbsp": "report",
+            "spaces": "normalise",
+            "bom_at_start": "remove",
+            "skip": ["vendor/", "third_party/", "node_modules/", "*.min.*", "*.lock", "uv.lock",
+                     "package-lock.json"],
+        },
     }
 
 
@@ -70,9 +83,33 @@ def test_backup_dir_tilde_is_expanded(repo, isolated_git):
         ("remove_paths = ['!x']\n", "negation"),
         ("remove_whole_claude_dir = 'yes'\n", "true or false"),
         ("not toml at all [\n", "TOML"),
+        ("[docs]\nincude = []\n", "unknown key"),
+        ("[chars]\nmode = 'aggressive'\n", "mode"),
+        ("[chars]\nnbsp = 'remove'\n", "nbsp"),
+        ("[chars]\nspaces = 'zap'\n", "spaces"),
+        ("[chars]\nbom_at_start = 'maybe'\n", "bom_at_start"),
+        ("[chars]\nskip = ['!vendor/']\n", "negation"),
+        ("[docs]\nhook = 'loud'\n", "hook"),
+        ("[docs]\npatterns = ['**']\n", "every line"),
+        ("[docs]\npatterns = ['re:(unclosed']\n", "regular expression"),
+        ("[docs]\npatterns = ['re:.*']\n", "empty line"),
+        ("[docs]\ninclude = ['!x.md']\n", "negation"),
+        ("docs = 'yes'\n", "table"),
     ],
 )
 def test_bad_config_is_an_error_not_a_guess(repo, text, needle):
     repo.write_config(text)
     with pytest.raises(ConfigError, match=needle):
         load(repo.root)
+
+
+def test_docs_and_chars_tables_load_into_the_config(repo):
+    repo.write_config("[docs]\nhook = 'warn'\npatterns = ['re:^Made with AI']\n"
+                      "[chars]\nmode = 'report'\nnbsp = 'keep'\nskip = ['gen/']\n")
+    cfg = load(repo.root)
+    assert cfg.docs.hook == "warn" and cfg.docs.patterns == ["re:^Made with AI"]
+    assert cfg.docs.include == DEFAULTS["docs"]["include"]
+    assert (cfg.chars.mode, cfg.chars.nbsp, cfg.chars.skip) == ("report", "keep", ["gen/"])
+    policy = cfg.chars.policy()
+    assert (policy.mode, policy.nbsp, policy.spaces, policy.bom_at_start) == (
+        "report", "keep", "normalise", "remove")
