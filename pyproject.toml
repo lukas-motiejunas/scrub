@@ -12,6 +12,14 @@ dependencies = []
 [project.scripts]
 scrub = "scrub.cli:main"
 
+[project.optional-dependencies]
+# The pixel lane ([media] pixel = "reencode" | "wmr"). Pillow is named because scrub imports
+# it itself (re-encode, size checks); remove-ai-watermarks needs it too.
+wmr = [
+    "pillow>=10.0",
+    "remove-ai-watermarks[visible]>=0.90.0",
+]
+
 [build-system]
 requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
@@ -27,3 +35,11 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.uv]
+# The two platforms scrub supports (Windows first, Linux too). Without this, uv may pick a
+# dependency version that ships wheels for macOS only (it did: c2pa-python 0.38.2).
+required-environments = [
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
