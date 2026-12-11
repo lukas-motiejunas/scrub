@@ -4,6 +4,10 @@ Order for every file written (CLAUDE.md rules 1, 4 and 6, applied to files):
   dry run unless --apply -> backup to <root>/.scrub/backup/<UTC>/<relative path> and check
   the copy -> temp file next to the original -> atomic os.replace -> re-read and verify ->
   on any problem, put the backup back and mark the file failed (exit 2).
+With `[media] pixel` on, the pixel lane (scrub/pixel/pipeline.py) runs first, on images only;
+the strip and every check below then apply to its output, and its own re-scan runs on the
+written bytes. `scrub check` and the hooks call process() without a lane: pixels never change
+there.
 <root> is the git top level, or the current folder outside a repo. `.scrub/` ignores itself
 with its own `.gitignore` (`*`), so no repo file is edited.
 The report names fields, never their values.
@@ -41,6 +45,8 @@ class FileResult:
     bytes_after: int | None = None
     verify: str = "not run"
     reason: str = ""
+    pixel: object = None  # scrub.pixel.pipeline.Outcome when the lane ran on this file
+    pixel_mode: str = ""
 
     def to_json(self, mode: str) -> dict:
         return {
@@ -50,6 +56,7 @@ class FileResult:
             "kept": unique(i.kind for i in self.kept),
             "bytes_before": self.bytes_before, "bytes_after": self.bytes_after,
             "verify": self.verify, "reason": self.reason,
+            **({"pixel": self.pixel.to_json(self.pixel_mode)} if self.pixel is not None else {}),
         }
 
 
@@ -168,10 +175,24 @@ def _restore(path: Path, saved: Path) -> None:
 # ---- one file ----
 
 def process_image(path: Path, rel: str, policy: Policy, apply: bool, backup: Backup | None,
-                  data: bytes | None = None) -> FileResult:
+                  data: bytes | None = None, lane=None) -> FileResult:
     r = FileResult(rel)
     data = path.read_bytes() if data is None else data
     r.bytes_before = len(data)
+    original = data
+    if lane is not None:
+        from scrub.pixel import gwr, pipeline
+        r.pixel_mode = lane.mode
+        try:
+            r.pixel = lane.run(data, policy)
+        except pipeline.PixelRefuse as e:
+            r.status, r.reason, r.format = "skipped", str(e), images.sniff(data) or ""
+            return r
+        except (pipeline.PixelError, gwr.GwrError, OSError) as e:
+            r.status, r.format = "error", images.sniff(data) or ""
+            r.reason = f"pixel lane: {e}; untouched"
+            return r
+        data = r.pixel.data  # what the strip below works on; `original` is what is on disk
     try:
         c = images.clean(data, policy)
     except Unsupported as e:
@@ -182,11 +203,14 @@ def process_image(path: Path, rel: str, policy: Policy, apply: bool, backup: Bac
         return r
     r.format, r.removed, r.kept = c.format, c.removed, c.kept
     r.bytes_after = len(c.data)
-    if not c.removed:
-        r.status, r.verify = "clean", "nothing to remove"
+    if not c.removed and c.data == original:
+        problems = _after(lane, r, c.data)
+        r.status, r.verify = ("clean", "nothing to remove") if not problems else (
+            "error", "failed: " + "; ".join(problems))
+        r.reason = "" if not problems else "the pixel lane's re-scan failed; untouched"
         return r
     if not apply:
-        problems = images.verify(data, c.data, policy)
+        problems = images.verify(data, c.data, policy) + _after(lane, r, c.data)
         r.status = "would clean" if not problems else "error"
         r.verify = "ok (in memory)" if not problems else "failed: " + "; ".join(problems)
         r.reason = "" if not problems else "would fail verification; untouched"
@@ -197,7 +221,8 @@ def process_image(path: Path, rel: str, policy: Policy, apply: bool, backup: Bac
     except (OSError, MediaError) as e:
         r.status, r.reason = "error", f"write failed: {e}"
         return r
-    problems = images.verify(data, path.read_bytes(), policy)
+    written = path.read_bytes()
+    problems = images.verify(data, written, policy) + _after(lane, r, written)
     if problems:
         _restore(path, saved)
         r.status, r.verify = "failed", "failed: " + "; ".join(problems)
@@ -206,6 +231,15 @@ def process_image(path: Path, rel: str, policy: Policy, apply: bool, backup: Bac
         return r
     r.status, r.verify = "cleaned", "ok"
     return r
+
+
+def _after(lane, r: FileResult, final: bytes) -> list[str]:
+    """The pixel lane's re-scan (and --verify detectors) on the bytes that are kept."""
+    if lane is None or r.pixel is None or r.pixel.skipped:
+        if lane is not None and lane.verify and r.pixel is not None:
+            lane._detect(r.pixel, final, images.sniff(final), "after")
+        return []
+    return lane.after(r.pixel, final)
 
 
 def process_video(path: Path, rel: str, policy: Policy, apply: bool,
@@ -260,18 +294,23 @@ def process_video(path: Path, rel: str, policy: Policy, apply: bool,
             tmp.unlink(missing_ok=True)
 
 
-def process(path: Path, rel: str, policy: Policy, apply: bool, backup: Backup | None) -> FileResult:
+def process(path: Path, rel: str, policy: Policy, apply: bool, backup: Backup | None,
+            lane=None) -> FileResult:
     if path.suffix.lower() in video.EXTENSIONS:
         return process_video(path, rel, policy, apply, backup)
-    return process_image(path, rel, policy, apply, backup)
+    return process_image(path, rel, policy, apply, backup, lane=lane)
 
 
 # ---- the command ----
 
 def run_media(root: Path, cfg: Config, targets: list[Path], apply: bool,
-              mode: str | None = None) -> tuple[int, dict, Report]:
+              mode: str | None = None, verify: bool = False) -> tuple[int, dict, Report]:
     mode = mode or cfg.media.mode
     policy = Policy(mode, cfg.media.provenance)
+    lane = None
+    if cfg.media.pixel != "off":
+        from scrub.pixel.pipeline import Lane
+        lane = Lane(cfg, apply, verify)
     in_repo = gitx.toplevel(root) is not None
     backup = Backup(root) if apply else None
     results: list[FileResult] = []
@@ -286,23 +325,26 @@ def run_media(root: Path, cfg: Config, targets: list[Path], apply: bool,
                                       reason=f"outside {root}; run scrub from a folder that "
                                              "contains it"))
         else:
-            results.append(process(path, rel, policy, apply, backup))
+            results.append(process(path, rel, policy, apply, backup, lane))
     code = 2 if any(r.status in ("error", "failed") for r in results) else 0
     data = {
         "scrub": __version__, "root": str(root), "config": cfg.source, "mode": mode,
         "provenance": cfg.media.provenance, "dry_run": not apply,
         "backup": str(backup.dir) if backup and backup.dir else None,
+        "pixel": lane.summary() if lane else {"mode": "off"},
         "files": [r.to_json(mode) for r in results], "exit_code": code,
     }
-    return code, data, _report(root, cfg, mode, policy, apply, results, backup)
+    return code, data, _report(root, cfg, mode, policy, apply, results, backup, lane)
 
 
-def _report(root, cfg, mode, policy, apply, results, backup) -> Report:
+def _report(root, cfg, mode, policy, apply, results, backup, lane=None) -> Report:
     r = Report(f"scrub {__version__} media | {root.name} | mode {mode} | config: {cfg.source}",
                dry_run=not apply)
     if any(x.kind == "video" for x in results):
         tool = video.find_ffmpeg()
         r.lines.append(f"video: {tool.label}" if tool else "video: ffmpeg not available")
+    if lane is not None:
+        r.lines.append(lane.header())
     if policy.drops(PROVENANCE):
         r.lines.append(f"provenance = strip, reason: {cfg.media.provenance_reason}")
     elif cfg.media.provenance == "strip":
@@ -316,6 +358,13 @@ def _report(root, cfg, mode, policy, apply, results, backup) -> Report:
             r.lines.append("    removed: " + "; ".join(_label(i) for i in x.removed))
         if x.kept:
             r.lines.append("    kept: " + ", ".join(unique(i.kind for i in x.kept)))
+        if x.pixel is not None:
+            done = apply and x.status in ("cleaned", "clean")
+            r.lines += [f"        {s.strip()}" if s.startswith("  ") else
+                        f"    pixel{'' if done else ', would run'}: {s}" for s in x.pixel.steps]
+            if x.pixel.skipped:
+                r.lines.append(f"    pixel lane skipped: {x.pixel.skipped}")
+            r.lines += [f"    {s}" for s in x.pixel.rescan + x.pixel.verify]
         if x.reason:
             r.lines.append(f"    {x.reason}")
     c2pa = [x.path for x in results if any(i.kind == "C2PA/JUMBF" for i in x.kept)]
@@ -330,6 +379,10 @@ def _report(root, cfg, mode, policy, apply, results, backup) -> Report:
         for kind in unique(i.kind for i in x.removed):
             counts[kind] = counts.get(kind, 0) + 1
     r.changed = [(kind, f"{n} file{'s' if n != 1 else ''}") for kind, n in counts.items()]
+    lane_done = [x for x in done if x.pixel is not None and x.pixel.steps and not x.pixel.skipped]
+    if lane_done:
+        n = len(lane_done)
+        r.changed.append((f"pixel lane ({lane.mode})", f"{n} file{'s' if n != 1 else ''}"))
     kept: dict[str, int] = {}
     for x in results:
         for kind in unique(i.kind for i in x.kept):

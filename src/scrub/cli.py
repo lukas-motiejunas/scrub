@@ -113,7 +113,8 @@ def cmd_hook(args) -> int:
 def cmd_media(args) -> int:
     root = _root()
     cfg = _config(args, root)
-    code, data, report = run_media(root, cfg, args.paths, apply=args.apply, mode=args.mode)
+    code, data, report = run_media(root, cfg, args.paths, apply=args.apply, mode=args.mode,
+                                   verify=args.verify)
     print(json.dumps(data, indent=2) if args.json else report.render())  # ASCII JSON
     return code
 
@@ -166,12 +167,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("hook_args", nargs="*", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_hook)
     s = sub.add_parser("media", parents=[common],
-                       help="strip photo/video metadata (pixels and streams untouched)")
+                       help="strip photo/video metadata (pixels untouched unless [media] pixel)")
     s.add_argument("paths", nargs="*", type=Path,
                    help="files or folders (default: the current folder; folders use [media] include)")
     s.add_argument("--apply", action="store_true", help="act (default is a dry run)")
     s.add_argument("--mode", choices=["privacy", "full"], help="override [media] mode")
     s.add_argument("--json", action="store_true", help="machine-readable output")
+    s.add_argument("--verify", action="store_true",
+                   help="with [media] pixel: run the local detectors (raiw identify, gwr detect) "
+                        "before and after, and quote what they say")
     s.set_defaults(func=cmd_media)
     s = sub.add_parser("cache", help="scrub's download cache (~/.scrub/cache): list, fetch gwr, "
                                      "clear")

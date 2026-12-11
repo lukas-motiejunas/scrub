@@ -11,6 +11,9 @@ scrub cleans a git repo before you share it. It removes three things:
   and real writing systems (Lithuanian, Cyrillic, CJK, Arabic, Hebrew, combining marks) are
   left alone. Plus boilerplate lines such as the badge in Markdown and `.txt` files.
 
+Optionally (off by default), `scrub media` also works on the **pixels** of images: a plain
+re-encode, or the bundled watermark tools (see [Pixels](#pixels-media-pixel)).
+
 Every command is a **dry run** until you add `--apply`. A history rewrite writes a **verified
 backup bundle first**. scrub **never pushes**.
 
@@ -25,6 +28,11 @@ From a local checkout of this repo:
 uv tool install "F:/path/to/scrub"         # puts `scrub` on your PATH (per user)
 uvx --from "F:/path/to/scrub" scrub check  # or run it once without installing
 ```
+
+For the pixel lane (`[media] pixel`), install the extra from the checkout:
+`uv tool install --force ".[wmr]"` (adds remove-ai-watermarks, OpenCV, Pillow: about 490 MB).
+Nothing else is installed on the PC; the one binary scrub may need is downloaded into its own
+cache on first use (see [Pixels](#pixels-media-pixel)).
 
 `scrub git --history --apply` also needs git-filter-repo. scrub looks for `git filter-repo`,
 then `py -3.8 -m git_filter_repo`, and says clearly if neither works. To install it:
@@ -41,7 +49,8 @@ then `py -3.8 -m git_filter_repo`, and says clearly if neither works. To install
 | `scrub docs [PATHS] [--apply] [--staged]` | Hidden characters in every tracked text file, plus the `[docs]` boilerplate patterns in the `include` files. `--all-text` is accepted as an alias (chars always cover every text file). | Tracked text files (not staged) |
 | `scrub text -` | The same rules as a filter: stdin to stdout, report on stderr. For PR bodies and messages. | No (writes stdout) |
 | `scrub hook install` / `uninstall` | commit-msg, pre-commit (text and media) and pre-push hooks in **this clone's** `.git/hooks` only. | `.git/hooks` |
-| `scrub media [PATHS] [--apply] [--mode privacy\|full] [--json]` | Strips photo, video and audio metadata. Pixels and streams are never re-encoded. See [Media](#media-scrub-media). | The media files (backup first) |
+| `scrub media [PATHS] [--apply] [--mode privacy\|full] [--json] [--verify]` | Strips photo, video and audio metadata. Pixels and streams are never re-encoded, unless `[media] pixel` asks for it. See [Media](#media-scrub-media) and [Pixels](#pixels-media-pixel). | The media files (backup first) |
+| `scrub cache list` / `fetch [--apply]` / `clear [--apply]` | scrub's download cache, `~/.scrub/cache`: what is there and whether it matches its pins; download gwr; delete everything. | The cache only |
 
 All commands take `--config PATH` (default: `scrub.toml` at the repo root; built-in defaults if
 there is none).
@@ -244,6 +253,69 @@ Limits: codec-level strings inside the packets (for example the x264 settings) s
 removing them changes the packets. Cover art inside audio files is kept and not inspected.
 Data after a JPEG's EOI (MPF secondary images, motion-photo video, HDR gain maps) is dropped.
 
+## Pixels (`[media] pixel`)
+
+Off by default: `pixel = "off"` never touches a pixel. Two other values, read only by
+`scrub media` (never by `scrub check` or the hooks):
+
+- **`reencode`**: Pillow decodes the image and saves it again in the same format: JPEG and
+  WebP at `[reencode] quality`, PNG losslessly; optionally resized (`max_side`) and with
+  Gaussian noise (`noise`). The ICC profile and the orientation are carried over. A file
+  with a C2PA manifest is skipped while `[media] provenance = "keep"` (re-encoding drops it).
+- **`wmr`**: the three bundled watermark tools, by `[wmr] backends`, run in this order:
+
+  | Backend | Tool | What it does | Needs |
+  | --- | --- | --- | --- |
+  | `visible` | remove-ai-watermarks 0.90 (`visible_engine = "raiw"`), its `remove_visible_detailed`, fill pinned to `cv2` | finds known visible AI marks (Gemini sparkle, vendor labels, ...) and inpaints them; reports its own post-fill check | the extra `scrub[wmr]` |
+  | `visible` | gwr 1.17.1 `remove` (`visible_engine = "gwr"`) | reverse-blends the Gemini/Veo visible mark | the gwr binary, downloaded on first `--apply` |
+  | `invisible` | gwr 1.17.1 `synthid` | lossy SDXL img2img regeneration against SynthID; nothing local can check the result | the gwr binary **and** about 7.3 GB of models, fetched only with `allow_model_download = true` (else every call gets `--regen-no-download` and the file fails, untouched) |
+  | `metadata` | watermarks-remover, **vendored** (stdlib, called as code) | drops C2PA and AI-generation metadata (then scrub's own strip runs as always) | nothing |
+
+  `[wmr] reason` is **required** and printed in every report. The `metadata` backend removes
+  AI provenance whatever `[media] provenance` says: that is what the reason is for.
+
+```toml
+[media]
+pixel = "wmr"          # off | reencode | wmr
+
+[reencode]
+quality = 90           # 1..100, JPEG and WebP
+max_side = 0           # 0 keeps the size
+noise = 0              # Gaussian sigma 0..25
+
+[wmr]
+backends = ["metadata", "visible"]   # any of metadata | visible | invisible
+visible_engine = "raiw"              # raiw | gwr
+allow_model_download = false
+reason = "my own renders, published labelled as AI"
+```
+
+**Same safety as the rest of `scrub media`:** dry run by default (a dry run runs the steps in a
+temp folder outside the repo, downloads nothing and does not run the SynthID regeneration);
+`--apply` writes a backup to `.scrub/backup/<UTC>/` first, then an atomic replace, then
+re-reads the file. Checks: same format, same pixel size (unless `max_side`), scrub's own
+strip-and-verify on the result, and with the `metadata` backend a **re-scan** by
+watermarks-remover that must find no C2PA or AI metadata. Any failure leaves the original in
+place (exit 2). JPEG, PNG and WebP only, one frame; GIF and animated files skip the lane and
+are still stripped. Videos get the metadata strip only.
+
+**Honest reports.** Each step says which tool ran and quotes what it said
+(`visible-mark removal by remove-ai-watermarks 0.90.0 (cv2 fill): Google Gemini visible
+watermark (sparkle); its post-fill check: cleaned`). scrub never prints "watermark removed".
+`--verify` runs the local detectors on the image before and after (remove-ai-watermarks
+`identify`, gwr `detect` when it is in the cache) and quotes their answers; `--json` has
+them in full. No detector here can see SynthID.
+
+**gwr, the one downloaded binary.** froggeric/gemini-watermark-and-synthid-remover v1.17.1,
+the release asset for this platform: `wmr-windows-x86_64.zip` (68,994,770 bytes) or
+`wmr-linux-x86_64.tar.gz` (115,303,857 bytes). Other platforms: not pinned, so gwr is
+unavailable there. It goes to `~/.scrub/cache/gwr/1.17.1/<platform>/` only when the config
+uses it and you pass `--apply` (or `scrub cache fetch --apply`). The archive's size and SHA256
+and the SHA256 of every file in it are pinned in `src/scrub/pixel/gwr.py`; the files are
+hashed again before every run. It runs with its home and cache folders pointed into
+`~/.scrub/cache/gwr/home` and with its update check off, so it makes no network call and
+leaves nothing elsewhere. On Linux it needs `libgomp1` (present on Ubuntu 24.04).
+
 ## Safety model
 
 Protected **in code**. No flag turns these off, and each has a test:
@@ -282,7 +354,9 @@ protected or skipped and why, and how to undo it.
 | `scrub docs --apply` | `git restore -- <files>` (the report prints the exact command; `git diff` is the review). |
 | pre-commit `strip` | Before the commit finishes there is nothing to undo; after it: `git revert HEAD` or amend. |
 | `scrub hook install` | `scrub hook uninstall` |
-| `scrub media --apply` | Copy the originals back from `.scrub/backup/<UTC>/`; the report prints the path and a one-line copy command. |
+| `scrub media --apply` | Copy the originals back from `.scrub/backup/<UTC>/`; the report prints the path and a one-line copy command. The same for the pixel lane. |
+| `scrub cache fetch --apply` | `scrub cache clear --apply` |
+| `scrub cache clear --apply` | Nothing restores it; `scrub cache fetch --apply` downloads gwr again. |
 
 ## What a history rewrite cannot do
 
@@ -328,4 +402,5 @@ settings docs). That is a team decision, so scrub never writes it.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). Third-party code and downloads: [THIRD_PARTY.md](THIRD_PARTY.md)
+and [NOTICE](NOTICE).
