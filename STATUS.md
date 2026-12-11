@@ -223,10 +223,197 @@ Earlier dogfood runs found two bugs, fixed test-first before this run:
 - The remote path has spaces, so parsing `git remote -v` lost it and no push commands were
   printed. Now one `git remote get-url` call per remote, and the URL is shell-quoted.
 
+## Media (branch `media`, 2026-12-11)
+
+`scrub media [paths]`, the `[media]` table, media findings in `scrub check`, and the media
+pre-commit hook. Measured on the same PC; ffmpeg 6.1.1 in WSL Ubuntu-24.04 (none on PATH).
+
+`uv run pytest -q` -> **180 passed in 70.65s** (130 before + 50 media tests; the 7 video tests
+ran, none skipped). The media tests alone: 50 passed in 13.98s.
+
+| Spec item | Test(s) |
+| --- | --- |
+| Decoded pixels identical (Pillow decode before/after) | `test_media_images.py`: the JPEG, PNG, WebP (lossless) and GIF (2 frames) tests; the JPEG scan data byte-identical: `test_jpeg_entropy_data_is_byte_identical` |
+| Kept / dropped per mode | JPEG privacy, full; PNG privacy, full; WebP privacy, full, orientation; GIF (one test each in `test_media_images.py`) |
+| Orientation kept as a one-field EXIF | `dict(im.getexif()) == {0x0112: 6}` in the JPEG/PNG tests, `{0x0112: 8}` for WebP |
+| C2PA kept in privacy and in full (keep); dropped only with full + strip + reason, reason printed; "may invalidate" printed | `test_jpeg_c2pa_*`, `test_provenance_strip_*` |
+| DigitalSourceType kept alone | `test_xmp_digital_source_type_is_kept_alone_in_privacy_mode`, `test_png_xmp_with_digital_source_type_keeps_only_that` |
+| Corrupt/truncated untouched with an error (exit 2) | truncated JPEG at 50% and 97%, PNG with one flipped letter (only the CRC catches it), garbage `.png`, unparsable EXIF |
+| HEIC/AVIF "not supported yet", untouched | `test_heic_is_reported_not_supported_and_untouched` |
+| Dry run changes nothing (no `.scrub/` either) | `test_dry_run_changes_nothing_and_writes_no_backup`, `test_video_dry_run_changes_nothing` |
+| Backup first, self-ignored `.scrub/` | `test_apply_backs_up_the_original_first_in_a_self_ignored_dir` |
+| Re-scan after write; survivor -> original restored, exit 2 | `test_a_field_that_survives_the_write_restores_the_original` (a COM segment), `test_changed_image_data_fails_and_restores` (one scan byte), `test_exif_signature_hidden_in_a_kept_segment_fails_and_restores` (byte search) |
+| Video: tags gone, streamhash equal (mp4, mkv, mp3); re-encoding caught | `test_video_metadata_removed_streams_bit_identical[mp4/mkv/mp3]`, `test_reencoded_streams_fail_verification_and_the_original_stays` |
+| No ffmpeg -> "video: ffmpeg not available", unchanged | `test_no_ffmpeg_reports_it_and_changes_nothing` |
+| MP4 C2PA box + provenance keep -> skipped, unchanged | `test_mp4_with_a_c2pa_box_is_skipped_while_provenance_is_kept` |
+| Report never prints values (text, JSON, check, hook) | `test_report_names_fields_but_never_prints_their_values`, `test_json_never_prints_values_either`, the check and block-hook tests, the video tests |
+| `scrub check` media findings, `--json` | `test_check_reports_media_findings_then_clean` (exit 1, then 0 after `scrub media --apply`) |
+| pre-commit strip / block / warn; partly staged refused; foreign pre-commit left alone | `test_pre_commit_*`, `test_install_skips_a_foreign_pre_commit_instead_of_failing` (real `git commit`) |
+| Config validation | `test_config_errors_exit_2` (strip without reason, bad mode, bad hook, unknown key), `test_init_writes_the_media_table` |
+
+**The tests bite (hand mutation, 2026-12-11).** 14 single-line breaks of the code, one at a
+time: 10 were caught at first. The 4 that survived exposed real gaps (the pixel-equality check,
+the signature byte search, the video streamhash comparison, and the PNG CRC check, whose test
+was failing for another reason); I added or fixed a test for each, and all 4 are caught now.
+Two later tests (the zlib cap, the in-repo walk) were each checked the same way: caught.
+
+### Dogfood 1: the kasa-v2 screenshots (copied to a temp dir, never in place)
+
+41 PNG files (3,849,834 bytes) from `mockups/kasa-v2/_shots/` copied to `$T/shots`.
+**Result: 41 scanned, 0 changed: they carry no metadata at all.** An independent chunk inventory
+(the test-side reader in `tests/mediafix.py`) agrees: every file has only `IHDR`, `IDAT`, `IEND`.
+`--mode full` gives the same result.
+
+```text
+$ scrub media shots
+scrub 0.1.0 media | scrub-media-dogfood.qmeh | mode privacy | config: defaults (no scrub.toml)
+DRY RUN: nothing was changed. Re-run with --apply to act.
+shots/dark-admin-1280.png  [png, privacy] clean: 144140 -> 144140 bytes; verify: nothing to remove
+shots/dark-admin-390.png  [png, privacy] clean: 71063 -> 71063 bytes; verify: nothing to remove
+... (39 similar lines)
+
+-- Would change --
+  (nothing)
+-- Protected / skipped --
+  = 41 files               already clean
+-- Undo --
+  (nothing to undo)
+[exit 0]
+```
+
+### Dogfood 2: the same 41 screenshots with metadata spliced in
+
+So the run has something to do: each screenshot was copied to `$T/injected` with five chunks
+spliced in after `IHDR`, **without re-encoding**: `tEXt` (Author), `iTXt` XMP, `eXIf` (Make,
+Model, BodySerialNumber, GPS; no Orientation), `tIME`, `zTXt` (Comment). All values are fake.
+If scrub removes exactly those chunks and nothing else, every cleaned file must be
+byte-identical to the original screenshot.
+
+```text
+$ scrub media injected --apply
+scrub 0.1.0 media | scrub-media-dogfood.qmeh | mode privacy | config: defaults (no scrub.toml)
+injected/dark-admin-1280.png  [png, privacy] cleaned: 144932 -> 144140 bytes; verify: ok
+    removed: tEXt (Author); XMP; eXIf (9 tags: Make, Model, ExifIFD, BodySerialNumber, GPSInfo, 4 other); tIME; zTXt (Comment)
+injected/dark-admin-390.png  [png, privacy] cleaned: 71855 -> 71063 bytes; verify: ok
+    removed: tEXt (Author); XMP; eXIf (9 tags: Make, Model, ExifIFD, BodySerialNumber, GPSInfo, 4 other); tIME; zTXt (Comment)
+... (39 similar pairs of lines)
+
+-- Changed --
+  - tEXt                   41 files
+  - XMP                    41 files
+  - eXIf                   41 files
+  - tIME                   41 files
+  - zTXt                   41 files
+-- Protected / skipped --
+  (nothing)
+-- Undo --
+  Originals are in C:\Users\<user>\AppData\Local\Temp\scrub-media-dogfood.qmeh\.scrub\backup\20261211T003126Z (same relative paths). To undo, copy them back:
+    python -c "import shutil; shutil.copytree(r'C:\Users\<user>\AppData\Local\Temp\scrub-media-dogfood.qmeh\.scrub\backup\20261211T003126Z', r'C:\Users\<user>\AppData\Local\Temp\scrub-media-dogfood.qmeh', dirs_exist_ok=True)"
+[exit 0]
+
+$ python compare.py      # sha256 of each cleaned file vs the original screenshot
+byte-identical to the original screenshot after cleaning: 41/41
+```
+- 41 of 41 cleaned, 41 verified ok, 41 backups in `.scrub/backup/20261211T003126Z/injected/`,
+  `.scrub/.gitignore` = `*`.
+- A second run: `41 files already clean`.
+- `grep` for the fake values (serial, make, name, comment) in both reports: 0 hits.
+
+### Dogfood 3: one video through WSL ffmpeg
+
+A 3 s H.264/AAC clip made with WSL ffmpeg with fake `title`, `artist`, `comment`, `location`
+and a stream `handler_name`, then cleaned with the scrub CLI (`$T/video_dogfood.py`):
+
+```text
+ffmpeg: ffmpeg in WSL Ubuntu-24.04
+made clip.mp4: 45827 bytes
+tag names before: {'format': ['artist', 'comment', 'compatible_brands', 'encoder', 'location', 'location-eng', 'major_brand', 'minor_version', 'title'], 'stream 0': ['encoder', 'handler_name', 'language', 'vendor_id'], 'stream 1': ['handler_name', 'language', 'vendor_id']}
+streamhash before:
+  0,v,SHA256=1583d2274e67fcaac188fa277cb4ebc0b532cc8f038458723b856c34ed0b4127
+  1,a,SHA256=5316a9e6dab9342cbb4edb18d08e808429a7482a66e135ea1f235ffca7ebd1a7
+$ scrub media video/clip.mp4 --apply
+scrub 0.1.0 media | scrub-media-dogfood.qmeh | mode privacy | config: defaults (no scrub.toml)
+video: ffmpeg in WSL Ubuntu-24.04
+video/clip.mp4  [mp4, privacy] cleaned: 45827 -> 45638 bytes; verify: ok
+    removed: title (format); artist (format); encoder (format); comment (format); location-eng (format); location (format); handler_name (stream 0); encoder (stream 0)
+
+-- Changed --
+  - title                  1 file
+  - artist                 1 file
+  - encoder                1 file
+  - comment                1 file
+  - location-eng           1 file
+  - location               1 file
+  - handler_name           1 file
+-- Protected / skipped --
+  (nothing)
+-- Undo --
+  Originals are in C:\Users\<user>\AppData\Local\Temp\scrub-media-dogfood.qmeh\.scrub\backup\20261211T003156Z (same relative paths). To undo, copy them back:
+    python -c "import shutil; shutil.copytree(r'C:\Users\<user>\AppData\Local\Temp\scrub-media-dogfood.qmeh\.scrub\backup\20261211T003156Z', r'C:\Users\<user>\AppData\Local\Temp\scrub-media-dogfood.qmeh', dirs_exist_ok=True)"
+[exit 0]
+tag names after: {'format': ['compatible_brands', 'major_brand', 'minor_version'], 'stream 0': ['handler_name', 'language', 'vendor_id'], 'stream 1': ['handler_name', 'language', 'vendor_id']}
+streamhash after:
+  0,v,SHA256=1583d2274e67fcaac188fa277cb4ebc0b532cc8f038458723b856c34ed0b4127
+  1,a,SHA256=5316a9e6dab9342cbb4edb18d08e808429a7482a66e135ea1f235ffca7ebd1a7
+streamhash EQUAL
+secret values in the report: none
+```
+The tags left after cleaning are ffmpeg's own defaults (`handler_name` = VideoHandler /
+SoundHandler, `language` = und, `vendor_id`), which scrub's verify allows by value.
+
+### Media: not checked
+- **Real camera files**: no phone/camera JPEG, HEIC or video was tested; all fixtures are
+  synthetic (Pillow, ffmpeg lavfi). MPF/motion-photo/HDR-gain-map JPEGs are handled by rule
+  (trailing data dropped), not by a test on a real file.
+- **C2PA validation**: no c2patool here; "may invalidate" is the documented caveat, not a
+  measurement. The C2PA fixtures are structural fakes, not signed manifests.
+- **mov, m4a, webm** through `scrub media`: not run. The same ffmpeg command, run by hand in
+  the prototype on mov, m4a, webm (and mkv, mp3), removed the tags with equal streamhashes;
+  through scrub, only mp4, mkv and mp3 ran (the tests).
+- **A uuid XMP box in an mp4**: detection is written; no fixture goes through ffmpeg with one.
+- **Video in the pre-commit hook** and in `scrub check` ranges: written, not tested.
+- **ffmpeg on PATH** (non-WSL): the code path exists; this PC has none, so only WSL ran.
+- **Linux**: not run. **Large files**: the largest test file is the 45 KB clip.
+- **Symlinked media files** are skipped by code; no test (Windows symlinks need privileges).
+
+### Media: ASSUMED (decided during the build)
+1. Orientation is never applied to pixels; when it is not 1, a one-field EXIF (big-endian TIFF,
+   Orientation only) is written in place of the old EXIF, in both modes. Values outside 1..8
+   are dropped. EXIF that can't be parsed means the orientation can't be carried over, so the
+   file is left untouched (exit 2).
+2. DigitalSourceType is kept as a one-property XMP (only when it is a plain URI; otherwise the
+   file is left untouched). In a GIF this is "not supported yet" (skipped).
+3. Dropped as privacy: JFIF thumbnails (the JFIF density header stays), MPF, FlashPix, every
+   unknown APPn/ancillary chunk/RIFF chunk, PNG `iDOT` (its offsets break when chunks move),
+   data after EOI/IEND/RIFF/trailer. Kept: Adobe APP14 (needed to decode), PNG colour and
+   animation chunks, GIF loop count. An unknown critical PNG chunk or GIF block = untouched.
+4. An application extension whose identifier starts with `C2PA` is a GIF C2PA manifest.
+5. `[media] hook` also accepts `off`. `--mode` on the command line overrides `[media] mode`;
+   provenance comes only from scrub.toml, so its reason is on file.
+6. `provenance = "strip"` in privacy mode is accepted and ignored (the report says so).
+7. Explicit file arguments are processed whatever `include` says; folders use `include`
+   (case-insensitive), and in a repo only files git would see (`ls-files -co --exclude-standard`).
+8. `scrub check` reads the working-tree copy of each media path in scope; unreadable media are
+   listed as skipped, not as errors (exit 2 stays for configuration errors).
+9. The pre-commit hook works on the staged blob; in strip mode it only touches a file whose
+   working copy equals the staged one. "ffmpeg not available" and unsupported formats warn
+   but do not block; other unreadable files block in strip/block mode (fail closed).
+10. `scrub hook install` skips a foreign pre-commit hook (reported) instead of failing, because
+    many repos already use the pre-commit framework; commit-msg/pre-push keep the old rule.
+11. `scrub media` exits 0 when every file is cleaned, clean or skipped; 2 when any file errors
+    or fails verification. A dry run that finds metadata exits 0 (it is not `check`).
+12. Removed video tag values of 8+ bytes are byte-searched in the output as an extra check;
+    shorter values rely on ffprobe alone.
+13. ffmpeg's own default tags after `-map_metadata -1` are allowed by exact value
+    (`handler_name` VideoHandler/SoundHandler/..., `language` und, `vendor_id`, mkv `DURATION`,
+    format `encoder` = `Lavf`, ftyp brands).
+14. WSL is started with `wsl.exe -d Ubuntu-24.04 -e`, not `--` as specified: `--` runs a Linux
+    shell, which expanded `$HOME` and `;` in a test file name (measured).
+
 ## Not built (out of the approved MVP)
 
-- The proposal's `docs`/`text` and `media` commands, `--report FILE`, and `[tool.scrub]` in
-  `pyproject.toml`.
+- The proposal's `docs`/`text` command (another lane), `--report FILE`, and `[tool.scrub]` in
+  `pyproject.toml`. (`media` is built: see Media above.)
 - `rich` output (plain ASCII report instead; costs no dependency).
 - `scrub init` does not print the Claude Code `attribution` snippet; the README mentions the
   setting instead.
