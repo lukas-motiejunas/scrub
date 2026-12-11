@@ -300,3 +300,16 @@ def test_pre_push_refuses_a_pushed_file_with_a_bidi_control(repo, monkeypatch, c
     assert p.returncode != 0
     assert b"U+202E" in p.stdout + p.stderr
     assert subprocess.run(["git", "for-each-ref"], cwd=bare, capture_output=True).stdout == b""
+
+
+def test_pre_push_refuses_a_bidi_added_and_removed_inside_the_push(repo, monkeypatch, capsys, tmp_path):
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    install(repo, monkeypatch, capsys)
+    for content in ("x = 1\u202e\n", "x = 1\n"):
+        repo.write("a.py", content)
+        repo.git("add", "a.py")
+        repo.git("commit", "-q", "--no-verify", "-m", "step")
+    p = subprocess.run(["git", "push", "-q", str(bare), "main"], cwd=repo.root, capture_output=True)
+    assert p.returncode != 0
+    assert b"U+202E" in p.stdout + p.stderr

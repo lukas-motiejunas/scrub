@@ -16,11 +16,20 @@ Text or binary, in this order (git's own rules first):
   4. otherwise a NUL byte in the first 8000 bytes means binary (git's buffer_is_binary);
   5. content that is not valid UTF-8 is skipped (ASSUMED: scrub never rewrites a legacy
      encoding it would have to guess), and so is a file over MAX_BYTES.
+
+The blocking classes (bidi controls, stray tag characters: Trojan Source) cannot be skipped
+away: a file skipped by rules 2, 3 or 5 is still searched for them (non-UTF-8 decoded with
+surrogateescape) and a hit is a finding, though scrub never edits a skipped file. Skip rules
+and attributes come from the repo being checked, so they must not open a hole (security
+review, 2026-12-11). Only a NUL byte ends the search: random binary data would match a bidi
+byte sequence about once per megabyte. ASSUMED residual risk: a text file with a NUL byte in
+its first 8000 bytes is never searched.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +39,15 @@ from scrub.config import Config
 
 MAX_BYTES = 20 * 1024 * 1024  # ASSUMED: bigger "text" is data, not something to clean by hand
 ATTRS = ("binary", "text", "diff", "linguist-generated", "linguist-vendored")
+# A fast pre-filter for chars.BLOCKING (the bidi set and the whole tag block).
+BLOCKING_RX = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]")
+
+
+def blocking_only(path: str, text: str) -> list[chars.Finding]:
+    """The blocking findings in text (RGI flag tag sequences excluded), fast when there are none."""
+    if not BLOCKING_RX.search(text):
+        return []
+    return [f for f in chars.scan(text, chars.Policy(mode="off"), path).findings if f.blocking]
 
 
 @dataclass
@@ -65,6 +83,7 @@ class TextScan:
     scanned: int = 0
     results: list[FileResult] = field(default_factory=list)  # files with anything to say
     skipped: dict[str, list[str]] = field(default_factory=dict)  # reason -> paths
+    blobs: set[str] = field(default_factory=set)  # blob ids looked at (index/commit sources)
 
     def skip(self, reason: str, path: str) -> None:
         self.skipped.setdefault(reason, []).append(path)
@@ -170,7 +189,7 @@ def scan(root: Path, cfg: Config, source: str = "worktree", pathspecs: list[str]
     ts = TextScan(source)
     entries = list_entries(root, source, pathspecs, cwd, rev, only)
     skip_rules = [paths.Rule.parse(p) for p in cfg.chars.skip]
-    candidates = []
+    candidates = []  # (mode, sha, path, skip reason or None)
     for mode, sha, path in entries:
         if mode == "120000":
             ts.skip("symlink (never written through)", path)
@@ -178,21 +197,18 @@ def scan(root: Path, cfg: Config, source: str = "worktree", pathspecs: list[str]
             ts.skip("submodule", path)
         else:
             rule = next((r for r in skip_rules if r.matches(path)), None)
-            if rule is not None:
-                ts.skip(f"[chars] skip {rule.pattern}", path)
-            else:
-                candidates.append((mode, sha, path))
-    attrs = _attributes(root, source, rev, [p for _m, _s, p in candidates])
-    blobs = (audit.read_objects(root, sorted({s for _m, s, _p in candidates}))
+            candidates.append((mode, sha, path, f"[chars] skip {rule.pattern}" if rule else None))
+    attrs = _attributes(root, source, rev, [c[2] for c in candidates])
+    blobs = (audit.read_objects(root, sorted({c[1] for c in candidates}))
              if source != "worktree" else {})
-    for mode, sha, path in candidates:
+    ts.blobs = set(blobs)
+    for mode, sha, path, reason in candidates:
         a = attrs.get(path, {})
-        if _is_set(a.get("linguist-generated")) or _is_set(a.get("linguist-vendored")):
-            ts.skip("generated/vendored (gitattributes)", path)
-            continue
-        if a.get("binary") == "set" or a.get("text") == "unset" or a.get("diff") == "unset":
-            ts.skip("binary (gitattributes)", path)
-            continue
+        if reason is None:
+            if _is_set(a.get("linguist-generated")) or _is_set(a.get("linguist-vendored")):
+                reason = "generated/vendored (gitattributes)"
+            elif a.get("binary") == "set" or a.get("text") == "unset" or a.get("diff") == "unset":
+                reason = "binary (gitattributes)"
         if source == "worktree":
             f = root / path
             if f.is_symlink() or not f.is_file():
@@ -201,16 +217,22 @@ def scan(root: Path, cfg: Config, source: str = "worktree", pathspecs: list[str]
             data = f.read_bytes()
         else:
             data = blobs[sha]
-        if len(data) > MAX_BYTES:
-            ts.skip(f"larger than {MAX_BYTES // (1024 * 1024)} MB", path)
-            continue
         if a.get("text") != "set" and b"\0" in data[:8000]:
-            ts.skip("binary (NUL byte)", path)
-            continue
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            ts.skip("not UTF-8", path)
+            ts.skip(reason or "binary (NUL byte)", path)
+            continue  # never searched, not even for blocking classes (see the module doc)
+        text = None
+        if reason is None and len(data) > MAX_BYTES:
+            reason = f"larger than {MAX_BYTES // (1024 * 1024)} MB"
+        if reason is None:
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                reason = "not UTF-8"
+        if reason is not None:
+            ts.skip(reason, path)
+            found = blocking_only(path, data.decode("utf-8", "surrogateescape"))
+            if found:  # reported, never edited: before == after
+                ts.results.append(FileResult(path, mode, data, data, found, [], []))
             continue
         ts.scanned += 1
         new, findings, removed, refused = clean_file(cfg, path, text)
@@ -218,6 +240,35 @@ def scan(root: Path, cfg: Config, source: str = "worktree", pathspecs: list[str]
             ts.results.append(FileResult(path, mode, data, new.encode("utf-8"), findings,
                                          removed, refused))
     return ts
+
+
+def blocking_in_history(root: Path, rev_args: list[str], seen: set[str]) -> list[FileResult]:
+    """Every blob the commits in rev_args add or modify, except `seen`, searched for the
+    blocking classes only: a bidi control added and removed again inside one push still
+    ships in the pushed history. Reported under 'path (blob <id>, inside the range)'."""
+    raw = gitx.run(["log", *rev_args, "--raw", "-z", "--no-renames", "--no-abbrev", "-m",
+                    "--format=", "--diff-filter=d", "--"], root).stdout
+    tokens = raw.decode("utf-8", "surrogateescape").split("\0")
+    wanted: dict[str, str] = {}
+    k = 0
+    while k < len(tokens) - 1:
+        meta = tokens[k].lstrip("\n")
+        if meta.startswith(":"):
+            _old_mode, new_mode, _old, new, _status = meta[1:].split()
+            if new_mode not in ("120000", "160000") and set(new) != {"0"} and new not in seen:
+                wanted.setdefault(new, tokens[k + 1])
+            k += 2
+        else:
+            k += 1
+    out = []
+    for sha, data in audit.read_objects(root, sorted(wanted)).items():
+        if b"\0" in data[:8000]:
+            continue
+        label = f"{wanted[sha]} (blob {sha[:10]}, inside the range)"
+        found = blocking_only(label, data.decode("utf-8", "surrogateescape"))
+        if found:
+            out.append(FileResult(label, "", data, data, found, [], []))
+    return out
 
 
 # ---- writing ----

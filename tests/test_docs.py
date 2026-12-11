@@ -203,3 +203,11 @@ def test_text_keeps_a_protected_line_and_says_so(repo):
 def test_text_rejects_anything_but_stdin(repo, monkeypatch, capsys):
     monkeypatch.chdir(repo.root)
     assert main(["text", "README.md"]) == 2
+
+
+def test_apply_never_edits_a_skipped_file_even_with_a_bidi_finding(repo, monkeypatch, capsys):
+    repo.commit("v\n", {"vendor/x.js": "var a = 1;\u202e\n"})
+    code, out, _ = run(repo, monkeypatch, capsys, "--apply")
+    assert code == 0
+    assert (repo.root / "vendor/x.js").read_text("utf-8") == "var a = 1;\u202e\n"
+    assert "U+202E" in out and "BLOCKING" in out

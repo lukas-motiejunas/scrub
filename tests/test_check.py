@@ -174,3 +174,42 @@ def test_check_range_reads_files_from_the_tip_of_the_range(repo, monkeypatch, ca
     assert run(repo, monkeypatch, capsys)[0] == 1
     repo.commit("Newer\n", {"new.md": "dirty\u2066\n"})
     assert run(repo, monkeypatch, capsys, "HEAD~1..HEAD")[0] == 1
+
+
+# ---- the blocking classes cannot be skipped away (security review, 2026-12-11) ----
+
+@pytest.mark.parametrize("setup", ["vendor", "attr-binary", "attr-generated", "not-utf8"])
+def test_bidi_is_found_even_in_files_skipped_for_other_classes(repo, monkeypatch, capsys, setup):
+    if setup == "vendor":
+        repo.commit("v\n", {"vendor/x.js": "var a = 1;\u202e\n"})
+        path = "vendor/x.js"
+    elif setup == "attr-binary":
+        repo.commit("b\n", {".gitattributes": "*.py binary\n", "a.py": "x = 1\u202e\n"})
+        path = "a.py"
+    elif setup == "attr-generated":
+        repo.commit("g\n", {".gitattributes": "*.py linguist-generated\n", "a.py": "x\u2066\n"})
+        path = "a.py"
+    else:
+        (repo.root / "l1.txt").write_bytes(b"caf\xe9 \xe2\x80\xae\n")
+        repo.git("add", "l1.txt")
+        repo.git("commit", "-q", "-m", "latin1")
+        path = "l1.txt"
+    code, out, _ = run(repo, monkeypatch, capsys, "--json")
+    data = json.loads(out)
+    assert code == 1
+    bidi = [c for c in data["chars"] if c["class"] == "bidi"]
+    assert [c["path"] for c in bidi] == [path]
+
+
+def test_zero_width_in_a_vendored_file_is_still_skipped(repo, monkeypatch, capsys):
+    repo.commit("v\n", {"vendor/x.js": "var a\u200b = 1;\n"})
+    assert run(repo, monkeypatch, capsys)[0] == 0
+
+
+def test_range_finds_a_bidi_added_and_removed_inside_the_range(repo, monkeypatch, capsys):
+    repo.commit("Base\n", {"a.py": "x = 1\n"})
+    repo.commit("Sneak\n", {"a.py": "x = 1\u202e\n"})
+    repo.commit("Hide\n", {"a.py": "x = 1\n"})
+    code, out, _ = run(repo, monkeypatch, capsys, "HEAD~2..HEAD")
+    assert code == 1, out
+    assert "U+202E" in out and "a.py" in out

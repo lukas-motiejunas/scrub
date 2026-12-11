@@ -52,7 +52,9 @@ def run_check(root: Path, cfg: Config, rev_args: list[str] | None = None,
         text_scope = "tracked text files on disk"
     elif shas:
         ts = textfiles.scan(root, cfg, "commit", rev=shas[0], only=set(candidates))
-        text_scope = f"those files at {shas[0][:10]}"
+        ts.results += textfiles.blocking_in_history(root, rev_args, ts.blobs)
+        text_scope = (f"those files at {shas[0][:10]}; bidi/tag also in every blob the range "
+                      "adds")
     else:
         ts = textfiles.TextScan("commit")
         text_scope = "no commits in range"
