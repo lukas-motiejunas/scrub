@@ -48,3 +48,47 @@ hook = "strip"
 # Where `scrub git --history --apply` writes its git bundle BEFORE rewriting.
 # Keep it outside the repo: an in-repo backup branch gets rewritten too.
 backup_dir = "~/.scrub/backups"
+
+# `scrub docs`: boilerplate lines to delete from the `include` files (gitignore patterns).
+# patterns: whole-line globs (`*` and `?` only, `[` is literal) or `re:<regex>` (searched).
+# Protected in code: a line with Copyright, SPDX, Licensed under, the copyright sign or
+# Signed-off-by is never deleted; a file where a pattern would delete one is skipped.
+# hook: the pre-commit hook for everything but bidi/tag characters (those always block):
+# warn | strip (fix the staged files and re-stage them) | block.
+# THIS repo: README.md and STATUS.md quote the badge on purpose (they document it, and STATUS
+# holds real dogfood output), so boilerplate patterns apply only to these folders here. The
+# chars engine still covers every text file. Other projects keep the default include.
+[docs]
+include = [
+    ".github/**/*.md",
+    "docs/**/*.md",
+]
+patterns = [
+    "*Generated with [Claude Code]*",
+    "*Generated with Claude Code*",
+]
+hook = "strip"
+
+# The hidden-character engine. Runs on EVERY tracked text file (code, configs, docs, licence
+# files too: removing an invisible character never changes what a licence says).
+# mode: off | report | safe. Bidi controls and stray tag characters are always reported
+# (Trojan Source), even with mode = "off", and the hooks always refuse them.
+# nbsp: report | normalise | keep. NBSP before € is correct Lithuanian/French typography,
+# so the default only reports it. In code, outside string literals, safe mode normalises it.
+# spaces: report | normalise | keep, for the narrow/figure/thin/en/em spaces.
+# bom_at_start: remove | report | keep (PowerShell scripts always keep theirs).
+# skip: generated, vendored and lock files (gitignore patterns).
+[chars]
+mode = "safe"
+nbsp = "report"
+spaces = "normalise"
+bom_at_start = "remove"
+skip = [
+    "vendor/",
+    "third_party/",
+    "node_modules/",
+    "*.min.*",
+    "*.lock",
+    "uv.lock",
+    "package-lock.json",
+]

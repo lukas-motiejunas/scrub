@@ -1,7 +1,7 @@
 [project]
 name = "scrub"
 version = "0.1.0"
-description = "Removes AI-attribution trailers and personal tool state from git repos, with a verified backup first."
+description = "Removes AI-attribution trailers, personal tool state and hidden characters from git repos, with a verified backup first."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

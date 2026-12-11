@@ -1,10 +1,15 @@
 # scrub
 
-scrub cleans a git repo before you share it. It removes two things:
+scrub cleans a git repo before you share it. It removes three things:
 - AI-attribution lines from commit and tag messages: the `Co-Authored-By: Claude …` trailer and
   the `🤖 Generated with [Claude Code]` badge;
 - personal tool state from the tracked files and from history: `.claude/settings.local.json`,
-  `.superpowers/`, `.remember/`, and similar.
+  `.superpowers/`, `.remember/`, and similar;
+- hidden characters from **every tracked text file** (code in any language, configs, Markdown,
+  licence files too): zero-width spaces, bidi controls ("Trojan Source"), smuggled tag
+  characters, soft hyphens, stray variation selectors, control characters, odd spaces. Emoji
+  and real writing systems (Lithuanian, Cyrillic, CJK, Arabic, Hebrew, combining marks) are
+  left alone. Plus boilerplate lines such as the badge in Markdown and `.txt` files.
 
 Every command is a **dry run** until you add `--apply`. A history rewrite writes a **verified
 backup bundle first**. scrub **never pushes**.
@@ -33,16 +38,71 @@ then `py -3.8 -m git_filter_repo`, and says clearly if neither works. To install
 | `scrub check [RANGE] [--json]` | Read-only audit. Exit **0** clean, **1** findings, **2** error. | No |
 | `scrub git [--apply]` | Untracks matching paths (`git rm --cached`) and adds the rules to `.gitignore`. The files stay on disk. Staged, not committed. | Index + `.gitignore` |
 | `scrub git --history [--apply] [--yes]` | Rewrites every commit and tag with git-filter-repo: removes the configured trailers and lines from messages, and the configured paths from every commit. | All history |
-| `scrub hook install` / `uninstall` | commit-msg and pre-push hooks in **this clone's** `.git/hooks` only. | `.git/hooks` |
+| `scrub docs [PATHS] [--apply] [--staged]` | Hidden characters in every tracked text file, plus the `[docs]` boilerplate patterns in the `include` files. `--all-text` is accepted as an alias (chars always cover every text file). | Tracked text files (not staged) |
+| `scrub text -` | The same rules as a filter: stdin to stdout, report on stderr. For PR bodies and messages. | No (writes stdout) |
+| `scrub hook install` / `uninstall` | commit-msg, pre-commit and pre-push hooks in **this clone's** `.git/hooks` only. | `.git/hooks` |
 
 All commands take `--config PATH` (default: `scrub.toml` at the repo root; built-in defaults if
 there is none).
 
 ### `scrub check`
-- No range: checks the messages of every commit reachable from `HEAD`, and the tracked files.
+- No range: checks the messages of every commit reachable from `HEAD`, the tracked files, and
+  the text of every tracked text file as it is on disk.
 - With a range (`scrub check origin/main..HEAD`): checks those commits' messages and the files
-  they add or modify. Deleting a personal file is the fix, so it is not a finding.
-- `--json` prints the same data for CI: `findings`, `protected`, `errors`, `exit_code`.
+  they add or modify (their text as it is in the newest commit of the range). Deleting a
+  personal file is the fix, so it is not a finding. Bidi and tag characters are also searched
+  in every blob the range adds, so one added and removed again inside a push is still found.
+- `--json` prints the same data for CI: `findings`, `protected`, `errors`, `exit_code`, plus
+  `chars` (one entry per character: path, line, column, code point, name, class, action,
+  escaped context) and `docs` (boilerplate lines).
+
+### `scrub docs` and the hidden-character engine
+`scrub docs` runs two rules over the tracked files (or the `PATHS` you give):
+1. **chars**, on every text file. What it finds and what `safe` mode does:
+
+   | Class | Code points | `safe` mode |
+   | --- | --- | --- |
+   | bidi (BLOCKING) | U+202A–202E, U+2066–2069, LRM, RLM, ALM | removed; the hooks refuse it |
+   | tag (BLOCKING) | U+E0000–E007F, except the 3 RGI subdivision flags | removed; the hooks refuse it |
+   | zero-width | U+200B, word joiner; ZWJ/ZWNJ unless emoji or script glue | removed |
+   | bom | U+FEFF inside a file | removed |
+   | bom-at-start | U+FEFF at the start | `bom_at_start` (PowerShell files keep theirs) |
+   | soft-hyphen, invisible | U+00AD; U+2061–2064, U+180E, U+206A–206F, U+FFF9–FFFB | removed |
+   | variation-selector | a selector with no base that uses it, or a second one in a row | removed |
+   | control | C0 except tab/LF/CR, DEL, C1 | removed |
+   | nbsp | U+00A0 | `nbsp` setting (default: noted only) |
+   | space | narrow no-break, figure, thin, en/em, hair, ... | `spaces` setting (default: one normal space) |
+   | line-separator, blank-letter, format | U+2028/2029; Hangul/Khmer blank letters; other format chars | reported, never changed |
+
+   **Emoji-safe**: a ZWJ inside an emoji sequence, VS16 after an emoji, skin tones, keycaps
+   and the England/Scotland/Wales tag flags are kept (tested with 👨‍👩‍👧 ❤️ 👍🏽 1️⃣ 🏴󠁧󠁢󠁳󠁣󠁴󠁿 🏳️‍🌈).
+   **Code-aware**: in source files (by extension), NBSP and odd spaces outside string literals
+   are normalised in `safe` mode (they are a syntax hazard); inside a literal they are only
+   *noted*, because they may be data. Every other class is treated the same in or out of a
+   literal.
+   **Noted** is information, not a finding: `check` and the hooks do not fail on it. That is
+   how a Lithuanian or French `10 €` with a no-break space stays as written.
+2. **boilerplate**, on the `[docs] include` files: a line matching a pattern is deleted.
+
+Each finding is printed as `path:line:column U+XXXX NAME [class] action  near: <context>`, and
+the context is **escaped** (`\u200b`), so the hidden character itself never reaches your
+terminal.
+
+Skipped and listed: symlinks and submodules (never read or written through); `[chars] skip`
+rules; files with the `linguist-generated` / `linguist-vendored` attribute; binaries (git's
+`binary`, `-text` or `-diff` attribute, or a NUL byte in the first 8000 bytes); files that are
+not UTF-8; files over 20 MB. A skipped file is still searched for bidi and tag characters
+(except a NUL-byte binary) and a hit is a finding, but scrub never edits a skipped file.
+
+`--apply` writes the files (atomically, keeping CRLF and permission bits). It refuses if a file
+it would change has staged or unstaged changes, so `git diff` shows exactly scrub's edit and
+`git restore` undoes it. `--staged` works on the staged blobs instead and re-stages them.
+
+### `scrub text -`
+`gh pr view 12 --json body -q .body | scrub text - | gh pr edit 12 --body-file -`
+Applies chars (as prose), the `[docs]` patterns, then the message rules (the trailer block
+only). The cleaned text goes to stdout and the report to stderr; exit 0, or 2 for input that is
+not UTF-8.
 
 ### `scrub git --history`
 1. The dry run (default) runs the **same message function** over `git rev-list --all` and every
@@ -64,12 +124,22 @@ there is none).
    (`***`); if a URL is shown as `scheme://***`, re-add it from your own records.
 
 ### Hooks
-- **commit-msg** reads `hook` from `scrub.toml` at every commit:
+- **commit-msg** reads `hook` from `scrub.toml` at every commit. It applies the message rules
+  and the chars engine (in `[chars] mode`) to the message:
   - `off`: does nothing;
   - `warn`: prints what it would remove;
   - `strip` (default): removes it;
   - `block`: refuses the commit.
-- **pre-push** runs `scrub check` on the commits being pushed and refuses the push on findings.
+- **pre-commit** checks every staged text file (not only Markdown) with the same pipeline as
+  `scrub docs`. A bidi control or a stray tag character **always** refuses the commit: a human
+  must look at it. For the rest it follows `[docs] hook`:
+  - `warn`: prints the findings and commits as staged;
+  - `strip` (default): cleans the staged blobs, re-stages them, prints what changed. The
+    working-tree file is updated too when it matches the staged copy; otherwise it is left
+    as it is and the hook says so;
+  - `block`: refuses the commit on any finding.
+- **pre-push** runs `scrub check` on the commits being pushed (messages, paths, and the text of
+  the files they add or modify) and refuses the push on findings.
 - They are small Python launchers that re-run scrub with the Python that installed them
   (isolated mode `-I`). They need `python` (Windows) or `python3` (Linux) on PATH to start.
   scrub never overwrites or removes a hook it did not install.
@@ -86,20 +156,43 @@ remove_whole_claude_dir = false   # true adds ".claude/" and "CLAUDE.md" to remo
 keep_paths      = [".claude/settings.json", ".claude/hooks/"]   # wins over remove_paths
 hook            = "strip"         # off | warn | strip | block
 backup_dir      = "~/.scrub/backups"
+
+[docs]
+include  = ["**/*.md", ".github/**/*.md", "**/*.txt"]   # boilerplate patterns apply here
+patterns = ["*Generated with [Claude Code]*", "*Generated with Claude Code*"]  # globs or "re:..."
+hook     = "strip"           # pre-commit: warn | strip | block (bidi/tag always block)
+
+[chars]                      # runs on EVERY tracked text file
+mode         = "safe"        # off | report | safe   (bidi/tag are reported even when off)
+nbsp         = "report"      # report | normalise | keep   (report = noted, not a finding)
+spaces       = "normalise"   # report | normalise | keep   (narrow/figure/thin/... spaces)
+bom_at_start = "remove"      # remove | report | keep
+skip = ["vendor/", "third_party/", "node_modules/", "*.min.*", "*.lock", "uv.lock",
+        "package-lock.json"]
 ```
 
 - **Message patterns** are globs where only `*` and `?` are wildcards; `[` is literal, so the
   badge pattern means what it says. They match a whole line, and the token before `:` is
   case-insensitive, as in git.
-- **Path patterns** follow `.gitignore` rules (a test checks them against `git check-ignore`).
+- **Path patterns** (`remove_paths`, `keep_paths`, `[docs] include`, `[chars] skip`) follow
+  `.gitignore` rules (a test checks them against `git check-ignore`).
+- **`[docs] patterns`**: a whole-line glob (as above), or `re:<Python regex>`, searched in the
+  line. A regex that matches an empty line is refused.
 - An unknown key, a wrong type or an unsafe pattern is an error (exit 2). scrub never guesses.
 
 ## Safety model
 
 Protected **in code**. No flag turns these off, and each has a test:
 - **Licence files.** LICENSE, LICENCE, COPYING, NOTICE, AUTHORS and CREDITS (any suffix, any
-  depth) are never removed. A `remove_paths` rule that matches one is an **error** that stops
-  the command before any change.
+  depth) are never deleted, untracked or removed from history. A `remove_paths` rule that
+  matches one is an **error** that stops the command before any change. Their text **is**
+  cleaned of hidden characters like any other text file: removing an invisible character never
+  changes what a licence says, and AI-written licence files can carry them too.
+- **Protected lines.** A `[docs] patterns` rule never deletes a line holding `Copyright`,
+  `SPDX`, `Licensed under`, `©` or `Signed-off-by`. If it would, that file's boilerplate edit is
+  skipped and reported (the chars cleaning still happens).
+- **Trojan Source.** Bidi controls and stray tag characters are always reported, even with
+  `[chars] mode = "off"`, even in skipped files, and the pre-commit hook always refuses them.
 - **Sign-offs.** `Signed-off-by:` is never removed. A `Signed-off-by` entry in `remove_trailers`
   is a config error.
 - **Human co-authors.** A `Co-authored-by:` line is removed only when it matches a configured
@@ -122,6 +215,8 @@ protected or skipped and why, and how to undo it.
 | `scrub init` | Delete `scrub.toml`. |
 | `scrub git --apply` | Before committing: run the `git restore --staged …` command the report prints, then delete the `# scrub:` block from `.gitignore`. After committing: `git revert HEAD`. The files never left your disk. |
 | `scrub git --history --apply` | `git clone <backup_dir>/<repo>-<UTC>.bundle <repo>-restored` gives you every ref as it was. The report prints the exact path. filter-repo's old→new commit map is in `.git/filter-repo/commit-map`. |
+| `scrub docs --apply` | `git restore -- <files>` (the report prints the exact command; `git diff` is the review). |
+| pre-commit `strip` | Before the commit finishes there is nothing to undo; after it: `git revert HEAD` or amend. |
 | `scrub hook install` | `scrub hook uninstall` |
 
 ## What a history rewrite cannot do
@@ -144,6 +239,20 @@ protected or skipped and why, and how to undo it.
   trailer alone where git would see one. It never errs the other way.
 - **Comment character.** The commit-msg hook assumes the comment character is `#`
   (`core.commentChar`).
+- **String literals are found by a simple quote-aware scan** (line and block comments,
+  backslash escapes, triple quotes, backticks). It does not know raw-string prefixes, heredocs,
+  regex literals or Rust lifetimes, and a `'` or `"` literal ends at the end of its line. A
+  mistake only changes whether an odd space is normalised or noted.
+- **Code comments are outside literals**, so an NBSP in a code comment is normalised in safe
+  mode.
+- **Emoji ranges are hand-written** (Python has no emoji property): broader than Unicode's
+  list, so the error is always on the keeping side. Private-use and unassigned code points
+  (icon fonts; emoji newer than Python's tables) are never reported.
+- **A file with a NUL byte in its first 8000 bytes is treated as binary and never searched**,
+  not even for bidi characters.
+- **Commit messages already in history** are not searched for hidden characters (only new
+  messages, by the commit-msg hook, and `scrub text -`).
+- **Only tracked files** are edited by `scrub docs`; pipe anything else through `scrub text -`.
 - **`core.hooksPath`.** If it is set, git ignores `.git/hooks`. `scrub hook install` warns you.
 
 ## Fix it at the source
