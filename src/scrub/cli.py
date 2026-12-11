@@ -118,6 +118,13 @@ def cmd_media(args) -> int:
     return code
 
 
+def cmd_cache(args) -> int:
+    from scrub.pixel.cache import run_cache
+    code, report = run_cache(args.action, apply=args.apply)
+    print(report.render())
+    return code
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="scrub", description=__doc__)
     p.add_argument("--version", action="version", version=f"scrub {__version__}")
@@ -166,6 +173,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--mode", choices=["privacy", "full"], help="override [media] mode")
     s.add_argument("--json", action="store_true", help="machine-readable output")
     s.set_defaults(func=cmd_media)
+    s = sub.add_parser("cache", help="scrub's download cache (~/.scrub/cache): list, fetch gwr, "
+                                     "clear")
+    s.add_argument("action", choices=["list", "fetch", "clear"])
+    s.add_argument("--apply", action="store_true", help="act (fetch and clear are dry runs)")
+    s.set_defaults(func=cmd_cache)
     return p
 
 
