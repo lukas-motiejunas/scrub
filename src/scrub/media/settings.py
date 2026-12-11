@@ -13,12 +13,14 @@ from dataclasses import dataclass
 MODES = ("privacy", "full")
 HOOK_MODES = ("off", "warn", "strip", "block")  # "off" is ASSUMED, to match the top-level hook
 PROVENANCE = ("keep", "strip")
+PIXEL = ("off", "reencode", "wmr")  # off: pixels are never touched (the default)
 
 MEDIA_DEFAULTS: dict = {
     "include": ["**/*.{jpg,jpeg,png,webp,gif,mp4,mov,m4a,mkv,webm,mp3}"],
     "mode": "privacy",
     "hook": "strip",
     "provenance": "keep",
+    "pixel": "off",
 }
 _KNOWN = set(MEDIA_DEFAULTS) | {"provenance_reason"}
 
@@ -37,6 +39,9 @@ hook = "strip"
 # and needs provenance_reason, which every report prints.
 provenance = "keep"
 # provenance_reason = "profile openly labelled as AI"
+# pixel: off | reencode | wmr. Only `scrub media` reads it (never check or the hooks).
+# off: the pixels are never touched. reencode: see [reencode]. wmr: see [wmr] (needs a reason).
+pixel = "off"
 """
 
 
@@ -47,6 +52,7 @@ class MediaConfig:
     hook: str
     provenance: str
     provenance_reason: str
+    pixel: str = "off"
 
     def matches(self, rel_posix: str) -> bool:
         return any(rx.fullmatch(rel_posix) for rx in _compiled(self.include))
@@ -62,7 +68,8 @@ def parse(data) -> MediaConfig:
     include = data.get("include", MEDIA_DEFAULTS["include"])
     if not isinstance(include, list) or not all(isinstance(x, str) and x for x in include):
         raise ValueError(f"[media] include must be a list of non-empty strings, got {include!r}")
-    for key, allowed in (("mode", MODES), ("hook", HOOK_MODES), ("provenance", PROVENANCE)):
+    for key, allowed in (("mode", MODES), ("hook", HOOK_MODES), ("provenance", PROVENANCE),
+                         ("pixel", PIXEL)):
         v = data.get(key, MEDIA_DEFAULTS[key])
         if v not in allowed:
             raise ValueError(f"[media] {key} must be one of {' | '.join(allowed)}, got {v!r}")
@@ -74,7 +81,8 @@ def parse(data) -> MediaConfig:
         raise ValueError('[media] provenance = "strip" needs provenance_reason (it is printed '
                          "in every report that strips provenance)")
     cfg = MediaConfig(tuple(include), data.get("mode", MEDIA_DEFAULTS["mode"]),
-                      data.get("hook", MEDIA_DEFAULTS["hook"]), provenance, reason.strip())
+                      data.get("hook", MEDIA_DEFAULTS["hook"]), provenance, reason.strip(),
+                      data.get("pixel", MEDIA_DEFAULTS["pixel"]))
     _compiled(cfg.include)  # validate the globs now
     return cfg
 

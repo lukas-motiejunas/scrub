@@ -13,6 +13,7 @@ from pathlib import Path
 
 from scrub import chars, docs, msgfilter, paths
 from scrub.media import settings as media_settings
+from scrub.pixel import settings as pixel_settings
 
 CONFIG_NAME = "scrub.toml"
 HOOK_MODES = ("off", "warn", "strip", "block")
@@ -137,6 +138,10 @@ class Config:
     chars: CharsConfig
     media: media_settings.MediaConfig = field(  # the [media] table; defaults when absent
         default_factory=lambda: media_settings.parse({}))
+    reencode: pixel_settings.ReencodeConfig = field(  # [reencode], read when pixel = reencode
+        default_factory=pixel_settings.ReencodeConfig)
+    wmr: pixel_settings.WmrConfig = field(  # [wmr], read when pixel = wmr
+        default_factory=pixel_settings.WmrConfig)
 
     def cleaner(self) -> msgfilter.Cleaner:
         return msgfilter.Cleaner(self.remove_trailers, self.remove_lines)
@@ -168,8 +173,8 @@ def render_default() -> str:
             out.extend(f"{k} = {_toml_value(v)}" for k, v in value.items())
         else:
             out.append(f"{key} = {_toml_value(value)}")
-    # [media] is rendered by its own module (scrub/media/settings.py), after the other tables.
-    return "\n".join(out) + "\n" + media_settings.render()
+    # [media], [reencode] and [wmr] are rendered by their own modules, after the other tables.
+    return ("\n".join(out) + "\n" + media_settings.render() + pixel_settings.render())
 
 
 def _str_list(data: dict, key: str, defaults: dict = DEFAULTS, where: str = "") -> list[str]:
@@ -224,10 +229,11 @@ def load(root: Path, path: Path | None = None) -> Config:
     else:
         data, source = {}, f"defaults (no {CONFIG_NAME})"
 
-    unknown = sorted(set(data) - set(DEFAULTS) - {"version", "media"})
+    tables = ["media", "reencode", "wmr"]  # parsed by their own modules
+    unknown = sorted(set(data) - set(DEFAULTS) - {"version", *tables})
     if unknown:
         raise ConfigError(f"{source}: unknown key(s) {', '.join(unknown)}; "
-                          f"known: {', '.join([*DEFAULTS, 'media'])}")
+                          f"known: {', '.join([*DEFAULTS, *tables])}")
     if data.get("version", 1) != 1:
         raise ConfigError(f"{source}: version must be 1")
     whole = data.get("remove_whole_claude_dir", DEFAULTS["remove_whole_claude_dir"])
@@ -257,6 +263,11 @@ def load(root: Path, path: Path | None = None) -> Config:
     )
     try:
         cfg.media = media_settings.parse(data.get("media", {}))
+        cfg.reencode = pixel_settings.parse_reencode(data.get("reencode", {}))
+        cfg.wmr = pixel_settings.parse_wmr(data.get("wmr", {}))
+        if cfg.media.pixel == "wmr" and not cfg.wmr.reason:
+            raise ValueError('[media] pixel = "wmr" needs [wmr] reason (it is printed in '
+                             "every report of a run that edits pixels or AI provenance)")
     except ValueError as e:
         raise ConfigError(f"{source}: {e}") from None
     try:  # validate with the code that will apply the rules
