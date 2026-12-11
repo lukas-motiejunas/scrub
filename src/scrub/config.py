@@ -8,10 +8,11 @@ Patterns are validated by the same code that applies them (msgfilter.Cleaner, pa
 from __future__ import annotations
 
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from scrub import chars, docs, msgfilter, paths
+from scrub.media import settings as media_settings
 
 CONFIG_NAME = "scrub.toml"
 HOOK_MODES = ("off", "warn", "strip", "block")
@@ -134,6 +135,8 @@ class Config:
     source: str
     docs: DocsConfig
     chars: CharsConfig
+    media: media_settings.MediaConfig = field(  # the [media] table; defaults when absent
+        default_factory=lambda: media_settings.parse({}))
 
     def cleaner(self) -> msgfilter.Cleaner:
         return msgfilter.Cleaner(self.remove_trailers, self.remove_lines)
@@ -165,7 +168,8 @@ def render_default() -> str:
             out.extend(f"{k} = {_toml_value(v)}" for k, v in value.items())
         else:
             out.append(f"{key} = {_toml_value(value)}")
-    return "\n".join(out) + "\n"
+    # [media] is rendered by its own module (scrub/media/settings.py), after the other tables.
+    return "\n".join(out) + "\n" + media_settings.render()
 
 
 def _str_list(data: dict, key: str, defaults: dict = DEFAULTS, where: str = "") -> list[str]:
@@ -220,9 +224,10 @@ def load(root: Path, path: Path | None = None) -> Config:
     else:
         data, source = {}, f"defaults (no {CONFIG_NAME})"
 
-    unknown = sorted(set(data) - set(DEFAULTS) - {"version"})
+    unknown = sorted(set(data) - set(DEFAULTS) - {"version", "media"})
     if unknown:
-        raise ConfigError(f"{source}: unknown key(s) {', '.join(unknown)}; known: {', '.join(DEFAULTS)}")
+        raise ConfigError(f"{source}: unknown key(s) {', '.join(unknown)}; "
+                          f"known: {', '.join([*DEFAULTS, 'media'])}")
     if data.get("version", 1) != 1:
         raise ConfigError(f"{source}: version must be 1")
     whole = data.get("remove_whole_claude_dir", DEFAULTS["remove_whole_claude_dir"])
@@ -250,6 +255,10 @@ def load(root: Path, path: Path | None = None) -> Config:
         docs=_docs(data, source),
         chars=_chars(data, source),
     )
+    try:
+        cfg.media = media_settings.parse(data.get("media", {}))
+    except ValueError as e:
+        raise ConfigError(f"{source}: {e}") from None
     try:  # validate with the code that will apply the rules
         cfg.cleaner()
         for p in cfg.remove_paths + cfg.keep_paths + cfg.docs.include + cfg.chars.skip:

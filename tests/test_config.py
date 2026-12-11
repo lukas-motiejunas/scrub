@@ -41,6 +41,7 @@ def test_init_writes_a_commented_file_that_loads_back_as_the_defaults(repo, monk
     assert text.count("\n# ") >= 5, "the file should explain itself"
     data = tomllib.loads(text)
     data.pop("version")
+    data.pop("media")  # the [media] table: tests/test_media_cli.py::test_init_writes_the_media_table
     assert data == DEFAULTS
     out = capsys.readouterr().out
     assert "Changed" in out and "Undo" in out and "scrub.toml" in out

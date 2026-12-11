@@ -40,7 +40,8 @@ then `py -3.8 -m git_filter_repo`, and says clearly if neither works. To install
 | `scrub git --history [--apply] [--yes]` | Rewrites every commit and tag with git-filter-repo: removes the configured trailers and lines from messages, and the configured paths from every commit. | All history |
 | `scrub docs [PATHS] [--apply] [--staged]` | Hidden characters in every tracked text file, plus the `[docs]` boilerplate patterns in the `include` files. `--all-text` is accepted as an alias (chars always cover every text file). | Tracked text files (not staged) |
 | `scrub text -` | The same rules as a filter: stdin to stdout, report on stderr. For PR bodies and messages. | No (writes stdout) |
-| `scrub hook install` / `uninstall` | commit-msg, pre-commit and pre-push hooks in **this clone's** `.git/hooks` only. | `.git/hooks` |
+| `scrub hook install` / `uninstall` | commit-msg, pre-commit (text and media) and pre-push hooks in **this clone's** `.git/hooks` only. | `.git/hooks` |
+| `scrub media [PATHS] [--apply] [--mode privacy\|full] [--json]` | Strips photo, video and audio metadata. Pixels and streams are never re-encoded. See [Media](#media-scrub-media). | The media files (backup first) |
 
 All commands take `--config PATH` (default: `scrub.toml` at the repo root; built-in defaults if
 there is none).
@@ -54,7 +55,8 @@ there is none).
   in every blob the range adds, so one added and removed again inside a push is still found.
 - `--json` prints the same data for CI: `findings`, `protected`, `errors`, `exit_code`, plus
   `chars` (one entry per character: path, line, column, code point, name, class, action,
-  escaped context) and `docs` (boilerplate lines).
+  escaped context) and `docs` (boilerplate lines). Media findings are in `findings` with
+  `"kind": "media"` (see [Media](#media-scrub-media)).
 
 ### `scrub docs` and the hidden-character engine
 `scrub docs` runs two rules over the tracked files (or the `PATHS` you give):
@@ -130,7 +132,10 @@ not UTF-8.
   - `warn`: prints what it would remove;
   - `strip` (default): removes it;
   - `block`: refuses the commit.
-- **pre-commit** checks every staged text file (not only Markdown) with the same pipeline as
+- **pre-commit** is one hook with two halves, each with its own mode. Both are checked
+  first; if **either** refuses, the commit is refused, both are reported, and **neither half
+  changes anything**. Only then does the media half strip, then the text half.
+- pre-commit, **text half**: every staged text file (not only Markdown) with the same pipeline as
   `scrub docs`. A bidi control or a stray tag character **always** refuses the commit: a human
   must look at it. For the rest it follows `[docs] hook`:
   - `warn`: prints the findings and commits as staged;
@@ -138,11 +143,16 @@ not UTF-8.
     working-tree file is updated too when it matches the staged copy; otherwise it is left
     as it is and the hook says so;
   - `block`: refuses the commit on any finding.
+- pre-commit, **media half**: staged media in privacy mode, by `[media] hook`
+  (`off | warn | strip | block`); see [Media](#media-scrub-media).
 - **pre-push** runs `scrub check` on the commits being pushed (messages, paths, and the text of
   the files they add or modify) and refuses the push on findings.
 - They are small Python launchers that re-run scrub with the Python that installed them
   (isolated mode `-I`). They need `python` (Windows) or `python3` (Linux) on PATH to start.
-  scrub never overwrites or removes a hook it did not install.
+  scrub never overwrites or removes a hook it did not install. A foreign commit-msg or
+  pre-push hook stops the install (nothing is changed); a foreign pre-commit hook (for example
+  the pre-commit framework's) is left alone and reported, and the other two are installed.
+  Chain `scrub hook run pre-commit` from it by hand; pre-push still checks every pushed commit.
 
 ## Configuration (`scrub.toml`)
 
@@ -178,7 +188,61 @@ skip = ["vendor/", "third_party/", "node_modules/", "*.min.*", "*.lock", "uv.loc
   `.gitignore` rules (a test checks them against `git check-ignore`).
 - **`[docs] patterns`**: a whole-line glob (as above), or `re:<Python regex>`, searched in the
   line. A regex that matches an empty line is refused.
+- **`[media]`** is described under [Media](#media-scrub-media); `scrub init` writes it too.
 - An unknown key, a wrong type or an unsafe pattern is an error (exit 2). scrub never guesses.
+
+## Media (`scrub media`)
+
+scrub is meant for any file, photos and video included. `scrub media` (default: the current
+folder) is a dry run until `--apply`. Folders are walked with `[media] include`
+(case-insensitive; in a repo, only files git would see: tracked or untracked-not-ignored).
+Explicit file paths are always processed.
+
+| Format | How | `privacy` mode drops | Kept |
+| --- | --- | --- | --- |
+| JPEG | pure Python, marker segments | EXIF (APP1), XMP, IPTC/Photoshop (APP13), comments, MPF, FlashPix, vendor APPn, JFIF thumbnails, data after EOI | ICC profile (APP2), Adobe (APP14), C2PA/JUMBF (APP11), orientation |
+| PNG | pure Python, chunks (CRC checked) | tEXt, zTXt, iTXt, eXIf, tIME, unknown ancillary chunks, data after IEND | iCCP, gAMA, cHRM, sRGB, pHYs, APNG chunks, caBX (C2PA), orientation |
+| WebP | pure Python, RIFF chunks; VP8X flags and RIFF size fixed | EXIF, XMP, unknown chunks | ICCP, C2PA, orientation |
+| GIF | pure Python, blocks | comment and application extensions | NETSCAPE2.0 / ANIMEXTS1.0 (loop count), C2PA |
+| mp4 mov m4a mkv webm mp3 | ffmpeg `-map 0 -map_metadata -1 -map_chapters -1 -c copy` + bitexact flags | global and per-stream tags, chapters, uuid XMP boxes | the streams, bit for bit |
+| HEIC / AVIF | | not supported yet: reported, never touched | |
+
+- **`full` mode** also drops the ICC profile. Orientation is kept in both modes.
+- **Orientation** is never applied to the pixels (a lossless JPEG rotation needs a DCT-domain
+  transform scrub does not have). A one-field EXIF that holds only Orientation is written instead.
+- **Provenance.** C2PA/JUMBF and IPTC `DigitalSourceType` are kept (DigitalSourceType as a
+  one-property XMP). They are dropped only in `full` mode with `provenance = "strip"`, which
+  needs a `provenance_reason`; every report prints it. Editing a file with a C2PA manifest may
+  invalidate the manifest even though it is kept; the report says so. A video whose C2PA box
+  would be lost to the stream copy is skipped instead.
+- **Verified, then kept.** Before the write: a backup copy in `.scrub/backup/<UTC>/<path>`
+  (checked by hash; the folder ignores itself). Then a temp file and an atomic replace. Then the
+  file is read back: images are re-parsed (no dropped part may remain, the pixel-carrying parts
+  must be byte-identical, and a byte search finds no EXIF/XMP/IPTC signature outside what is
+  kept on purpose); videos are re-probed (same streams and codecs, same `-f streamhash`
+  per-stream packet hashes, no tag outside ffmpeg's own defaults, no removed value in the
+  bytes). Any problem puts the original back and fails the file (exit 2).
+- **ffmpeg** is looked up on PATH, then in WSL (`wsl.exe -d Ubuntu-24.04 -e ffmpeg`). Without
+  one, videos are reported as "video: ffmpeg not available" and left alone.
+- **Reports name fields, never values**: "EXIF (9 tags: Make, Model, BodySerialNumber,
+  GPSInfo, ...)", never the serial or the coordinates.
+- `scrub check` reports media findings too (the working-tree copies of the media paths in
+  scope). The **pre-commit** hook (its media half) checks staged media in privacy mode; `[media] hook`:
+  `off | warn | strip | block` (default `strip`: cleans the staged file and re-adds it; a file
+  with unstaged changes refuses the commit instead). A foreign pre-commit hook is left alone.
+
+```toml
+[media]
+include = ["**/*.{jpg,jpeg,png,webp,gif,mp4,mov,m4a,mkv,webm,mp3}"]
+mode = "privacy"      # privacy | full
+hook = "strip"        # off | warn | strip | block (pre-commit, privacy mode)
+provenance = "keep"   # keep | strip (strip needs provenance_reason; full mode only)
+# provenance_reason = "profile openly labelled as AI"
+```
+
+Limits: codec-level strings inside the packets (for example the x264 settings) stay, because
+removing them changes the packets. Cover art inside audio files is kept and not inspected.
+Data after a JPEG's EOI (MPF secondary images, motion-photo video, HDR gain maps) is dropped.
 
 ## Safety model
 
@@ -218,6 +282,7 @@ protected or skipped and why, and how to undo it.
 | `scrub docs --apply` | `git restore -- <files>` (the report prints the exact command; `git diff` is the review). |
 | pre-commit `strip` | Before the commit finishes there is nothing to undo; after it: `git revert HEAD` or amend. |
 | `scrub hook install` | `scrub hook uninstall` |
+| `scrub media --apply` | Copy the originals back from `.scrub/backup/<UTC>/`; the report prints the path and a one-line copy command. |
 
 ## What a history rewrite cannot do
 

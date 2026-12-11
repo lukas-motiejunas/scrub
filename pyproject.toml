@@ -20,7 +20,10 @@ build-backend = "hatchling.build"
 packages = ["src/scrub"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pillow>=13.0.0",
+    "pytest>=8",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

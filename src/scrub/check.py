@@ -9,6 +9,9 @@ Scope:
 Text = the chars engine on every text file plus the [docs] boilerplate on the include files
 (textfiles.clean_file, the same pipeline `scrub docs` and the hooks run). A `noted` character
 (NBSP by the nbsp setting, an odd space inside a string literal) is listed, not a finding.
+Media = the paths in scope that match [media] include, read from the working tree in the
+[media] mode (scrub/media/check.py; ASSUMED there: ffprobe needs a file, so even in a range
+the working-tree copy is read). An unreadable media file is listed as skipped, not an error.
 Exit: 0 clean, 1 findings, 2 error (a remove_paths rule hits a protected licence file).
 """
 
@@ -20,6 +23,7 @@ from collections import defaultdict
 
 from scrub import __version__, audit, chars, docs_cmd, textfiles
 from scrub.config import Config
+from scrub.media import check as media_check
 from scrub.report import Report
 
 FIX_HINTS = [
@@ -58,6 +62,7 @@ def run_check(root: Path, cfg: Config, rev_args: list[str] | None = None,
     else:
         ts = textfiles.TextScan("commit")
         text_scope = "no commits in range"
+    media_findings, media_skipped = media_check.scan(root, cfg, candidates)
 
     findings, protected, errors = [], [], []
     for (kind, rule), commits in msgs.by_rule.items():
@@ -65,6 +70,8 @@ def run_check(root: Path, cfg: Config, rev_args: list[str] | None = None,
     for rule, ps in plan.removed.items():
         findings.append({"kind": "path", "rule": rule, "paths": ps})
     findings += _text_findings(ts)
+    findings += media_findings
+    protected += media_skipped
     for reason, commits in msgs.kept.items():
         protected.append({"what": reason, "why": "protected in code", "commits": commits})
     for rule, ps in plan.kept.items():
@@ -85,7 +92,8 @@ def run_check(root: Path, cfg: Config, rev_args: list[str] | None = None,
         "scope": {"messages": scope_label or "HEAD", "commits_scanned": msgs.scanned,
                   "paths": path_scope, "paths_scanned": len(candidates),
                   "text": text_scope, "text_files_scanned": ts.scanned,
-                  "text_files_skipped": ts.skipped},
+                  "text_files_skipped": ts.skipped,
+                  "media": media_check.SCOPE},
         "findings": findings,
         "chars": [f.as_dict(r.path) for r in ts.results for f in r.findings],
         "docs": [{"path": r.path, "line": n, "pattern": p, "action": action,
@@ -116,6 +124,11 @@ def run_check(root: Path, cfg: Config, rev_args: list[str] | None = None,
             r.changed += [(f"    {p}", "") for p in f["paths"][:20]]
             if len(f["paths"]) > 20:
                 r.changed.append((f"    ... and {len(f['paths']) - 20} more", ""))
+        elif f["kind"] == "media":
+            r.changed.append((f["rule"], _n(len(f["paths"]), "file")))
+            r.changed += [(f"    {p}", ", ".join(f["fields"][p])) for p in f["paths"][:20]]
+            if len(f["paths"]) > 20:
+                r.changed.append((f"    ... and {len(f['paths']) - 20} more", ""))
         else:
             r.changed.append((f["rule"], _n(len(f["commits"]), "commit")))
     r.changed += docs_cmd.changed_rows(ts)
@@ -127,7 +140,7 @@ def run_check(root: Path, cfg: Config, rev_args: list[str] | None = None,
         r.protected.append((p["what"], f"kept in {n} ({p['why']})"))
     for e in errors:
         r.protected.append((f"{', '.join(e['paths'])}", f"PROTECTED licence file; rule {e['rule']!r} refused"))
-    r.undo = list(FIX_HINTS)
+    r.undo = list(FIX_HINTS) + ([media_check.HINT] if media_findings else [])
     r.changed_heading = "-- Findings --"
     return code, data, r
 

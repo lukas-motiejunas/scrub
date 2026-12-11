@@ -15,10 +15,17 @@ hijack, and that -I stops it). If that interpreter is gone, the hook fails close
 Modes, read from scrub.toml at every run:
   commit-msg  `hook`: off | warn | strip | block. Message rules (msgfilter) plus the chars
               engine on the message, in `[chars] mode` (safe fixes only in strip mode).
-  pre-commit  every staged text file through textfiles.clean_file (chars + docs boilerplate).
-              A bidi control or stray tag character ALWAYS refuses the commit (Trojan Source:
-              a human must look at it; even `[chars] mode = "off"` does not hide it). The rest
-              follows `[docs] hook`: warn | strip (fix the staged blobs, re-stage) | block.
+  pre-commit  ONE hook, two halves, each with its own mode:
+              text: every staged text file through textfiles.clean_file (chars + docs
+              boilerplate). A bidi control or stray tag character ALWAYS refuses the commit
+              (Trojan Source: a human must look at it; even `[chars] mode = "off"` does not
+              hide it). The rest follows `[docs] hook`: warn | strip (fix the staged blobs,
+              re-stage) | block.
+              media: staged media in privacy mode (scrub/media/hook.py), `[media] hook`:
+              off | warn | strip | block.
+              Contract: both halves are planned read-only first. If either refuses, the commit
+              is refused, both are reported, and NOTHING is changed (no half strips). Only
+              then does media strip, then text strip.
   pre-push    `scrub check` on the commits being pushed: messages, paths, and the text of the
               files they add or modify. Uninstall the hooks to stop it.
 """
@@ -31,10 +38,15 @@ from pathlib import Path
 
 from scrub import __version__, chars, config, docs_cmd, gitx, textfiles
 from scrub.check import run_check
+from scrub.media import hook as media_hook
 from scrub.report import Report, safe
 
 MARKER = "scrub-hook v1"
 HOOKS = ("commit-msg", "pre-commit", "pre-push")
+# Many repos already have a pre-commit hook (the pre-commit framework), so a foreign one is
+# skipped and reported instead of failing the whole install. pre-push still checks the text
+# and media of every pushed commit, so the Trojan Source refusal survives the skip.
+OPTIONAL = ("pre-commit",)
 ZERO = "0" * 40
 SCISSORS = b"# ------------------------ >8 ------------------------"
 
@@ -76,13 +88,18 @@ class HookError(Exception):
 
 def install(root: Path) -> Report:
     d = hooks_dir(root)
-    foreign = [d / h for h in HOOKS if (d / h).exists() and not _ours(d / h)]
+    foreign = [d / h for h in HOOKS if h not in OPTIONAL and (d / h).exists() and not _ours(d / h)]
     if foreign:
         raise HookError(", ".join(str(f) for f in foreign) + " exists and was not installed by "
                         "scrub; nothing was changed. Move it aside or chain it by hand.")
     d.mkdir(parents=True, exist_ok=True)
     r = Report(f"scrub {__version__} hook install | repo {root.name}")
     for h in HOOKS:
+        if (d / h).exists() and not _ours(d / h):
+            r.protected.append(((d / h).as_posix(), "not installed by scrub; left alone. The "
+                                "text and media pre-commit checks are NOT installed: chain "
+                                "`scrub hook run pre-commit` by hand (pre-push still checks)"))
+            continue
         (d / h).write_text(launcher(h), encoding="utf-8", newline="\n")
         os.chmod(d / h, 0o755)
         r.changed.append((f"wrote {(d / h).as_posix()}", "launcher"))
@@ -90,6 +107,7 @@ def install(root: Path) -> Report:
     r.lines.append(f"commit-msg mode: {cfg.hook} (from {cfg.source}; read at every commit)")
     r.lines.append(f"pre-commit: staged text files; bidi/tag characters always refuse; the rest: "
                    f"{cfg.docs.hook} ([docs] hook)")
+    r.lines.append(f"pre-commit: staged media, privacy mode: {cfg.media.hook} ([media] hook)")
     r.lines.append("pre-push: refuses a push whose new commits have findings (scrub check).")
     hooks_path = gitx.run(["config", "core.hooksPath"], root, check=False).stdout.strip()
     if hooks_path:
@@ -178,26 +196,24 @@ def run_pre_commit(root: Path) -> int:
               "once: git commit --no-verify).", file=sys.stderr)
         return 1
     ts = textfiles.scan(root, cfg, "index")
+    media = media_hook.plan(root, cfg)
+    mode = cfg.docs.hook
+    text_refuses = bool(ts.with_findings) and (bool(ts.blocking) or mode == "block")
+    if text_refuses or media.refuses:
+        if ts.with_findings:
+            _text_refusal(ts, mode, by_media=not text_refuses)
+        media_hook.report_refusal(media, other_refused=text_refuses)
+        return 1
+    if media_hook.apply(root, media):
+        return 1  # a media strip failed; the text half is left untouched
     if not ts.with_findings:
         return 0
-    fixing = not ts.blocking and cfg.docs.hook == "strip"
     details = "\n".join(safe(x) for x in docs_cmd.detail_lines(ts, include_noted=False,
-                                                                 would=not fixing))
-    if ts.blocking:
-        print(f"{details}\nscrub pre-commit: commit refused: bidi control or tag character in "
-              "a staged file (BLOCKING: the Trojan Source class; a human must look).\n"
-              "Look at each one, then remove them: scrub docs --staged --apply (or by hand), "
-              "and commit again.", file=sys.stderr)
-        return 1
-    mode = cfg.docs.hook
+                                                                 would=mode != "strip"))
     if mode == "warn":
         print(f"{details}\nscrub pre-commit (warn): committed as staged; `scrub docs --staged "
               "--apply` would fix the above.", file=sys.stderr)
         return 0
-    if mode == "block":
-        print(f"{details}\nscrub pre-commit (block): commit refused. Fix: scrub docs --staged "
-              "--apply, review, commit again.", file=sys.stderr)
-        return 1
     targets = ts.changed
     left = textfiles.restage(root, targets) if targets else []
     msg = [details, f"scrub pre-commit (strip): cleaned and re-staged {len(targets)} file(s)."]
@@ -205,6 +221,22 @@ def run_pre_commit(root: Path) -> int:
             "copy was cleaned)" for p in left]
     print("\n".join(msg), file=sys.stderr)
     return 0
+
+
+def _text_refusal(ts: textfiles.TextScan, mode: str, by_media: bool) -> None:
+    details = "\n".join(safe(x) for x in docs_cmd.detail_lines(ts, include_noted=False,
+                                                                 would=True))
+    if ts.blocking:
+        print(f"{details}\nscrub pre-commit: commit refused: bidi control or tag character in "
+              "a staged file (BLOCKING: the Trojan Source class; a human must look).\n"
+              "Look at each one, then remove them: scrub docs --staged --apply (or by hand), "
+              "and commit again.", file=sys.stderr)
+    elif not by_media:  # mode == "block"
+        print(f"{details}\nscrub pre-commit (block): commit refused. Fix: scrub docs --staged "
+              "--apply, review, commit again.", file=sys.stderr)
+    else:
+        print(f"{details}\nscrub pre-commit ({mode}): text not fixed, because the media check "
+              "below refused the commit.", file=sys.stderr)
 
 
 def _exists(root: Path, sha: str) -> bool:
